@@ -21,9 +21,24 @@ impl App {
 
     /// 处理鼠标移动到窗口坐标 (`x`, `y`)（逻辑像素）：更新悬停、指针样式和进行中的拖动。
     pub(in crate::app) fn on_mouse_move(&mut self, x: f32, y: f32) {
+        if self.pointer.mouse != (x, y) {
+            self.overlays.tooltip.lsp_dismissed = false;
+        }
+        // 诊断卡片中的「快速修复」在指针进出时改变底色。
+        let (old_x, old_y) = self.pointer.mouse;
+        if let Some(fix) = self.hits.lsp_diagnostic_card.and_then(|card| card.fix)
+            && fix.contains(old_x, old_y) != fix.contains(x, y)
+        {
+            self.request_redraw();
+        }
         self.pointer.mouse = (x, y);
         self.update_scrollbar_hover(x, y);
         self.track_pdf_tools(x, y);
+        // 在语言提示卡片中拖动选择文字：悬停的目标不变，卡片保持显示。
+        if self.lsp_tip_drag(x, y) {
+            self.update_cursor_icon();
+            return;
+        }
 
         // 鼠标离开顶栏时解除关闭标签期间锁定的宽度，标签重新排布。
         if y >= TOP_BAR_END && self.tabs.width_lock.take().is_some() {
@@ -105,6 +120,7 @@ impl App {
         self.update_text_link();
         self.update_cursor_icon();
 
+        self.end_stale_text_drag();
         match self.pointer.drag {
             Drag::SearchDialog { grab } => self.move_search_dialog(x, y, grab),
             Drag::SearchDialogEdge { edge, from, rect } => {
@@ -160,10 +176,11 @@ impl App {
             }
             Drag::OutlineDivider { start, size } => self.drag_outline_divider(start, size, y),
             Drag::GitPanelDivider { start, size } => self.drag_git_panel(size - (y - start)),
-            Drag::TerminalDivider { start, size, right } => {
+            Drag::TerminalDivider { dock, start, size } => {
                 // 向上（面板在右侧时向左）拖动使面板变大；按排版允许的范围限制后再记录，
                 // 使记录的尺寸等于绘制的尺寸。拖过编辑区最小尺寸的一半时吸附为最大化，往回拖
                 // 又松开吸附，从最大的平常尺寸继续拖。
+                let right = self.dock_right(dock);
                 let wanted = if right {
                     size - (x - start)
                 } else {
@@ -175,21 +192,20 @@ impl App {
                     crate::app::terminal::EDITOR_MIN
                 };
                 // 按平常的大小量一次，量的时候不算正在进行的吸附过渡。
-                let was = self.terminal.maximized;
-                let grow = self.terminal.grow.take();
-                self.terminal.maximized = false;
+                let state = self.terminal.dock_mut(dock);
+                let was = state.maximized;
+                let grow = state.grow.take();
+                state.maximized = false;
                 if right {
                     self.terminal.width = wanted;
                 } else {
-                    self.terminal.height = wanted;
+                    self.terminal.height = wanted.max(crate::app::terminal::MIN_HEIGHT);
                 }
                 self.relayout();
-                let drawn = if right && self.terminal.dual {
-                    self.layout.terminal_secondary.w
-                } else if right {
-                    self.layout.terminal.w
+                let drawn = if right {
+                    self.terminal_dock_card(dock).w
                 } else {
-                    self.layout.terminal.h
+                    self.terminal_dock_card(dock).h
                 };
                 if right {
                     self.terminal.width = drawn;
@@ -197,12 +213,14 @@ impl App {
                     self.terminal.height = drawn;
                 }
                 // 吸附、松开吸附时和 ⌘⇧↩ 一样过渡；状态不变时继续原来的过渡。
-                let snap = !self.terminal.dual && drawn > 0.0 && wanted - drawn > keep / 2.0;
-                self.terminal.maximized = snap;
-                self.terminal.grow = grow;
-                if snap != was {
-                    self.start_terminal_grow();
+                let snap = drawn > 0.0 && wanted - drawn > keep / 2.0;
+                let state = self.terminal.dock_mut(dock);
+                state.maximized = was;
+                state.grow = grow;
+                if snap && !was {
+                    self.focus_terminal_dock(dock);
                 }
+                self.set_terminal_maximized(dock, snap);
                 self.relayout();
                 self.request_redraw();
             }
@@ -239,6 +257,10 @@ impl App {
                 start_x,
                 start_width,
             } => self.drag_log_files_edge(x, (start_x, start_width)),
+            Drag::DiffSplit {
+                start_x,
+                start_left,
+            } => self.drag_diff_split(x, start_x, start_left),
             Drag::LogBranches {
                 start_x,
                 start_width,
@@ -470,6 +492,7 @@ impl App {
             Drag::LogText => self.drag_log_text(x, y),
             Drag::Hex => self.drag_hex(x, y),
             Drag::MarkdownText => self.drag_markdown(x, y),
+            Drag::MarkdownBlock => self.drag_markdown_block(y),
             Drag::ImageResize => self.drag_image_resize(x),
             Drag::TableCells => self.drag_table(x, y),
             Drag::Field => {
@@ -570,6 +593,24 @@ impl App {
         true
     }
 
+    /// 开始编辑区中的文本拖动 `drag`，记下当前文档及其版本号。
+    pub(super) fn start_text_drag(&mut self, drag: Drag) {
+        self.pointer.drag = drag;
+        self.pointer.text_drag_doc = self.editor.active().map(|d| (d.id, d.revision));
+    }
+
+    /// 文本拖动开始后当前文档被编辑（任何途径：输入、Vim、重新载入、格式化）或换成了其他文档
+    /// 时结束拖动：拖动记下的偏移已不对应现在的文本，继续使用会选中无关的一段。
+    pub(in crate::app) fn end_stale_text_drag(&mut self) {
+        let now = self.editor.active().map(|d| (d.id, d.revision));
+        if !self.pointer.drag.on_text() || now.is_some() && now == self.pointer.text_drag_doc {
+            return;
+        }
+        self.pointer.drag = Drag::None;
+        self.pointer.drag_scrolled_at = None;
+        self.update_cursor_icon();
+    }
+
     /// 每帧绘制前调用：拖选停在编辑区边缘之外时，即使鼠标不动也按经过的时间滚动并扩展选区。
     pub(in crate::app) fn continue_drag_scroll(&mut self) {
         if self.drag_autoscrolling() {
@@ -579,8 +620,11 @@ impl App {
     }
 
     /// 是否需要逐帧自动滚动：正在拖选、列选择或拖动文字，鼠标位于编辑区边缘之外，且该方向仍可
-    /// 滚动。
+    /// 滚动；拖动预览中的块时见 [`App::markdown_drag_autoscrolling`]。
     pub(in crate::app) fn drag_autoscrolling(&self) -> bool {
+        if self.pointer.drag == Drag::MarkdownBlock {
+            return self.markdown_drag_autoscrolling();
+        }
         if self.pointer.drag == Drag::TerminalSelect {
             let view = self.terminal_view();
             let y = self.pointer.mouse.1;
@@ -589,15 +633,9 @@ impl App {
             };
             return (y < view.y && position < limit) || (y >= view.bottom() && position > 0.0);
         }
-        let selecting = matches!(
-            self.pointer.drag,
-            Drag::Select { .. }
-                | Drag::SelectLine { .. }
-                | Drag::Columns { .. }
-                | Drag::ColumnClick { .. }
-                | Drag::AddSelect { .. }
-                | Drag::MoveText { moving: true, .. }
-        );
+        // 在选区上按下、还没有开始拖动文字时不滚动。
+        let selecting = self.pointer.drag.on_text()
+            && !matches!(self.pointer.drag, Drag::MoveText { moving: false, .. });
         let (t, (x, y)) = (self.layout.text, self.pointer.mouse);
         let Some(doc) = self.editor.active() else {
             return false;

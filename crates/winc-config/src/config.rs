@@ -2,6 +2,7 @@
 //!
 //! 每一项设置的键名和读写规则由 `fields` 模块给出。
 
+mod auto_pairs;
 mod fields;
 mod transfer;
 
@@ -13,6 +14,7 @@ use crate::json::{self, Json};
 use fields::*;
 use winc_i18n::{LocaleChoice, t};
 
+pub use auto_pairs::{AutoPair, AutoPairs};
 pub use transfer::{Imported, export_config, import_config};
 
 /// 用户配置。
@@ -26,6 +28,10 @@ pub struct Config {
     ///
     /// 可用范围见 [`Config::EDITOR_SIZE_RANGE`]。
     pub editor_size: Option<f32>,
+    /// 编辑区行高与字号之比；未设置时为 20/13，即 13 号字配 20 像素的行高。
+    ///
+    /// 行高为字号乘该值后取整到整像素，随字号一同缩放。可用范围见 [`Config::LINE_HEIGHT_RANGE`]。
+    pub editor_line_height: Option<f32>,
     /// 编辑区等宽文字的字重，默认为 400，与界面字重无关；终端未设置 `terminal.fontWeight` 时
     /// 同样使用该字重。
     ///
@@ -33,6 +39,8 @@ pub struct Config {
     pub editor_font_weight: Option<u16>,
     /// 字体支持时把 `->`、`===` 等相邻的符号画成连写的字形，默认为否。
     pub editor_font_ligatures: Option<bool>,
+    /// 代码注释是否使用斜体，默认为是。
+    pub editor_italic_comments: Option<bool>,
     /// 界面字体（文件树、标签、状态栏）。
     pub ui_font: Option<String>,
     /// 界面字号（点）。
@@ -85,10 +93,15 @@ pub struct Config {
     pub new_file_on_startup: Option<bool>,
     /// 新建的未命名文件的语言（语言的标识，如 `markdown`）；未设置时为纯文本。
     pub default_language: Option<String>,
+    /// 内置规则认不出的扩展名所用的语言（`editor.extensionLanguages`）：扩展名（小写，不带点）
+    /// → 语言的标识。内置规则认得的扩展名不受影响。
+    pub extension_languages: BTreeMap<String, String>,
     /// 向空的未命名纯文本文档粘贴时是否按内容识别语言，默认为是。
     pub detect_language_on_paste: Option<bool>,
     /// 是否可以拖动选中的文字来移动或复制（`editor.dragAndDrop`），默认为是。
     pub drag_and_drop: Option<bool>,
+    /// 按字符组控制括号和引号的自动配对。
+    pub auto_pairs: AutoPairs,
     /// 把目录拖进已打开目录的窗口时怎样处理，默认每次询问。
     pub drop_folder: Option<FolderDrop>,
     /// 「在文件中查找」打开在哪里；没写时按键位方案：`idea` 为对话框，否则为侧栏。
@@ -108,12 +121,17 @@ pub struct Config {
     pub whole_lines: Option<bool>,
     /// 在编辑区右侧显示缩略图，默认为否。
     pub minimap: Option<bool>,
+    /// 在行号栏标出未保存的修改（与已保存的版本比较），默认为否；文件在 Git 仓库的 `HEAD` 中
+    /// 时以 Git 的改动标记为准。
+    pub mark_unsaved_changes: Option<bool>,
     /// 鼠标滚轮每滚一格平滑地滑到位，而不是立即跳到，默认为是。
     pub smooth_scrolling: Option<bool>,
     /// 光标移动时滑到新位置的方式，默认为不播放动画。
     pub smooth_caret_movement: Option<SmoothCaret>,
     /// 编辑区和差异视图中光标的形状，默认为竖线；开启 Vim 模式时只用于插入模式。
     pub cursor_style: Option<CursorStyle>,
+    /// 编辑区和输入框的光标是否闪烁，默认为是；终端光标由 `terminal_cursor_blinking` 决定。
+    pub cursor_blinking: Option<bool>,
     /// 在侧栏文件视图的底部显示大纲（当前文件的函数、类型、标题），默认为是。
     pub outline: Option<bool>,
     /// 何时显示空格和制表符，默认为选中时。
@@ -124,6 +142,15 @@ pub struct Config {
     ///
     /// 各项的可用范围见 [`Config::RULER_RANGE`]。
     pub editor_rulers: Vec<usize>,
+    /// 竖向括号对引导线：`false` 不显示，`"active"` 只显示光标所在的括号对，`true` 显示所有
+    /// 括号对；默认为不显示。
+    pub bracket_pair_guides: Option<BracketGuides>,
+    /// 横向括号对引导线：取值同 [`Config::bracket_pair_guides`]，默认为 `"active"`。
+    ///
+    /// 只在竖向引导线显示时生效：竖向为 `false` 时不绘制任何括号对引导线。
+    pub bracket_pair_guides_horizontal: Option<BracketGuides>,
+    /// 是否用更深的激活色高亮光标所在的括号对，默认为是。
+    pub highlight_active_bracket_pair: Option<bool>,
     /// 差异单栏显示：新旧内容上下排列，默认为否（左右并排）。
     pub diff_inline: Option<bool>,
     /// 差异中较长的未更改内容折叠为一行，默认为是；关闭后差异打开时就是全部展开的。
@@ -135,6 +162,8 @@ pub struct Config {
     /// 编辑器的标签按文件名加宽、显示完整的文件名，默认为是；关闭后标签有最大宽度，过长的文件名
     /// 截短。
     pub full_tab_names: Option<bool>,
+    /// 双击编辑器的标签时关闭该标签，不再用于保留预览标签，默认为否。
+    pub close_tab_on_double_click: Option<bool>,
     /// 新窗口沿用上次关闭时的大小和位置，默认为是。
     pub restore_window: Option<bool>,
     /// 配色：`auto` 跟随系统，`dark` 或 `light` 强制指定。
@@ -149,6 +178,9 @@ pub struct Config {
     pub markdown_remote_images: Option<bool>,
     /// Markdown 预览正文的最大宽度，默认为 [`TextWidth::Standard`]。
     pub markdown_text_width: Option<TextWidth>,
+    /// 分栏时预览的位置。配置中写作 `markdown.splitPreviewPosition`，取值为 `left` 或
+    /// `right`，默认为右侧。
+    pub split_preview_left: Option<bool>,
     /// Markdown 预览正文的字体，写法同 [`Config::editor_font`]；未设置时与界面字体相同。
     pub markdown_font: Option<String>,
     /// Markdown 预览正文的字号（点）；未设置时随编辑区字号按比例变化。
@@ -158,6 +190,8 @@ pub struct Config {
     /// Markdown 预览是否显示行号，默认为是：可编辑的预览在左侧写原文行号，其余预览在代码块中
     /// 写从 1 起的行号。
     pub markdown_line_numbers: Option<bool>,
+    /// Markdown 预览是否允许拖动块和列表项调整顺序，默认为否。
+    pub markdown_drag: Option<bool>,
     /// Markdown 文件的源代码是否也使用写作快捷键（标题、列表、链接等），默认为是；可编辑的
     /// 预览总是使用。
     pub markdown_shortcuts: Option<bool>,
@@ -234,6 +268,10 @@ pub struct Config {
     ///
     /// 可用范围见 [`Config::FONT_WEIGHT_RANGE`]。
     pub terminal_font_weight: Option<u16>,
+    /// 程序未指定时使用的终端光标形状，默认为方块。
+    pub terminal_cursor_style: Option<CursorStyle>,
+    /// 程序未指定时终端光标是否闪烁，默认为是。
+    pub terminal_cursor_blinking: Option<bool>,
     /// 终端回滚缓冲的行数。
     ///
     /// 可用范围见 [`Config::SCROLLBACK_RANGE`]，默认 10000 行。
@@ -260,8 +298,8 @@ pub struct Config {
     pub terminal_right_click: Option<TerminalRightClick>,
     /// 终端里把粗体的前 8 种颜色画成对应的亮色，供依赖粗体表示亮色的程序使用，默认为否。
     pub terminal_bold_is_bright: Option<bool>,
-    /// 终端面板是否放在编辑区右边（配置里的 `"position": "right"`）；否则（`"bottom"` 或
-    /// 没写）放在下面。
+    /// 默认终端面板是否放在编辑区右边（配置里的 `"position": "right"`）；否则（`"bottom"` 或
+    /// 没写）放在下面。新终端和终端按钮使用默认面板，另一侧面板中的终端位置不变。
     pub terminal_right: Option<bool>,
     /// 是否在面板右侧使用竖向列表管理终端，默认为否。
     pub terminal_vertical_tabs: Option<bool>,
@@ -269,6 +307,8 @@ pub struct Config {
     pub terminal_application_priority: Option<bool>,
     /// 是否启用远程模块（经 `ssh` 打开其他主机上的目录），默认为否。
     pub remote_enabled: Option<bool>,
+    /// 是否允许把远程连接的 SSH 登录密码保存在系统的凭据存储中，默认为否；关闭时清除已保存的。
+    pub remote_remember_passwords: Option<bool>,
     /// 远端目录挂载在本机的位置（SSHFS、Samba 映射的盘符等）：键是远端目录的显示写法
     /// `目标:/路径`（如 `devbox:/home/me`），值是本机上对应的目录（如 `Z:\`）。
     ///
@@ -287,6 +327,9 @@ pub struct Config {
     pub git_confirm_push: Option<bool>,
     /// 是否允许把通过验证的 HTTP(S) 密码保存在系统的凭据存储中，默认为是；关闭时清除已保存的。
     pub git_remember_credentials: Option<bool>,
+    /// 是否信任所有仓库的配置，默认为否：仓库配置中有会让 `git` 运行命令的设置或钩子时，
+    /// 先询问用户是否信任。
+    pub git_trust_all_repositories: Option<bool>,
     /// 联网的命令（`git`、检查更新、网络图片）是否跟随系统的代理设置，默认为是；环境里已有代理
     /// 变量或 `git` 自己配置了代理时以它们为准。
     pub system_proxy: Option<bool>,
@@ -294,6 +337,8 @@ pub struct Config {
     pub git_inline_blame: Option<bool>,
     /// 是否在提交视图的更改下方列出最近的提交和提交图，默认为否。
     pub git_commit_history: Option<bool>,
+    /// 是否在提交视图中显示各文件和各组的增删行数，默认为是。
+    pub git_line_counts: Option<bool>,
     /// 是否定时在后台获取远程仓库的更新，默认为否：获取会连接远程，需要认证的远程可能每次都
     /// 要求操作。
     pub git_auto_fetch: Option<bool>,
@@ -349,6 +394,13 @@ pub struct Config {
     ///
     /// 没写的语言自动选择工具。
     pub fix_commands: BTreeMap<String, String>,
+    /// 是否启用语言服务器模块（为打开的文件提供语言服务器），默认为否。
+    pub lsp_enabled: Option<bool>,
+    /// 是否为所有项目直接启动找到的语言服务器，不再询问，默认为否；为否时只直接启动用户为该
+    /// 项目启用过的服务器。
+    pub lsp_auto_start: Option<bool>,
+    /// 按语言标识指定的语言服务器命令。
+    pub lsp_commands: BTreeMap<String, String>,
 }
 
 /// 终端里哪一边的 ⌥ 当 Meta 用；另一边仍然输入 `å`、`∑` 这类字符。
@@ -618,6 +670,8 @@ pub enum RenderWhitespace {
     /// 只显示选中文字里的。
     #[default]
     Selection,
+    /// 只显示行首的。
+    Leading,
     /// 只显示行尾的。
     Trailing,
     /// 全部显示。
@@ -626,12 +680,30 @@ pub enum RenderWhitespace {
 
 impl RenderWhitespace {
     /// 全部选项，顺序与设置中菜单的顺序一致。
-    pub const ALL: [RenderWhitespace; 4] = [
+    pub const ALL: [RenderWhitespace; 5] = [
         RenderWhitespace::None,
         RenderWhitespace::Selection,
+        RenderWhitespace::Leading,
         RenderWhitespace::Trailing,
         RenderWhitespace::All,
     ];
+}
+
+/// 括号对引导线显示哪些括号对。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BracketGuides {
+    /// 不显示。
+    #[default]
+    Off,
+    /// 只显示光标所在的括号对。
+    Active,
+    /// 显示所有括号对。
+    All,
+}
+
+impl BracketGuides {
+    /// 全部取值，顺序与设置中菜单的顺序一致。
+    pub const ALL: [Self; 3] = [Self::Off, Self::Active, Self::All];
 }
 
 /// 编辑区光标的形状；开启 Vim 模式时只用于插入模式。
@@ -748,6 +820,12 @@ impl Config {
     ///
     /// 超出范围的值在读入时忽略并报告；上下限取自调参。
     pub const EDITOR_SIZE_RANGE: std::ops::RangeInclusive<f32> = 8.0..=32.0;
+    /// 编辑区行高与字号之比的合法范围。
+    ///
+    /// 下限 1.2：汉字字形接近占满字身，1 倍时上下两行的汉字相接（macOS 上 12 号字实测），1.2 倍时
+    /// 留出约 0.2 个字号的间隙。上限 2 即双倍行距，取自调参：一屏的行数已降到默认的约 77%。
+    /// 超出范围的值在读入时忽略并报告。
+    pub const LINE_HEIGHT_RANGE: std::ops::RangeInclusive<f32> = 1.2..=2.0;
     /// 界面字号的合法范围（点）。
     ///
     /// 超出范围的值在读入时忽略并报告；上下限取自调参。
@@ -1107,6 +1185,13 @@ fn private_if(secret: bool, path: &Path) -> std::io::Result<()> {
 pub fn config_path() -> Option<PathBuf> {
     let dir = config_dir()?;
     Some(dir.join("config.json"))
+}
+
+/// 返回用户主题目录的路径，无法确定用户配置目录时返回 `None`。
+///
+/// 主题存放在 [`config_path`] 对应目录下的 `themes` 子目录中，便携版使用便携数据目录。
+pub fn themes_dir() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join("themes"))
 }
 
 /// 返回项目配置文件的路径：`root`（打开的目录）下的 `.winc/config.json`。

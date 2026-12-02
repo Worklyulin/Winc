@@ -31,6 +31,7 @@ mod macos;
 mod portal;
 #[cfg(any(windows, target_os = "macos", test))]
 mod recents;
+mod relaunch;
 mod release_notes;
 mod shell_command;
 mod shell_integration;
@@ -56,6 +57,7 @@ mod x11;
 static ALLOC: large_alloc::LargeAlloc = large_alloc::LargeAlloc;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use winc_core::Lines;
 
@@ -128,6 +130,7 @@ pub fn run() {
     let (config, mut problems) = Config::load();
     set_locale(config.language.unwrap_or_default().resolve());
     problems.extend(keymap::install_from(&config));
+    app::install_extension_languages(&config);
     for problem in &problems {
         eprintln!("winc: {problem}");
     }
@@ -175,6 +178,15 @@ pub fn run() {
     if !bench.silent() && shell_command::detach(&args, &tokens) {
         std::process::exit(i32::from(failed));
     }
+
+    // 在打开文件、恢复现场和建立事件循环的同时读取主题目录。
+    let themes_dir = winc_config::themes_dir();
+    let theme_loader = {
+        let dir = themes_dir.clone();
+        std::thread::Builder::new()
+            .name("winc-themes-load".to_owned())
+            .spawn(move || theme::Themes::load(dir.as_deref()))
+    };
 
     let opened = open_targets(&mut editor, &args);
     for problem in &opened.problems {
@@ -263,6 +275,17 @@ pub fn run() {
         });
     }
 
+    let (themes, theme_problems) = match theme_loader {
+        Ok(worker) => worker
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+        Err(_) => theme::Themes::load(themes_dir.as_deref()),
+    };
+    let themes = Arc::new(themes);
+    for problem in &theme_problems {
+        eprintln!("winc: {problem}");
+    }
+
     // 设置页的改动写回该路径；无法计算路径（没有 HOME）时只修改内存中的配置。
     let config_path = winc_config::config_path();
     // 临时打开（`--wait`、`-`）和测量时只有这一个窗口：不记现场、不备份，新窗口没有可记录的状态。
@@ -270,10 +293,20 @@ pub fn run() {
         config_path: config_path.clone(),
         state_path: state_path.clone(),
         backup_root: backup_root.clone(),
+        themes: Arc::clone(&themes),
     });
     let mut winc = Winc::new(Some(event_loop.create_proxy()), template);
+    winc.watch_themes(themes_dir);
     let (key, proxy) = winc.reserve();
-    let mut app = App::new(editor, proxy, bench, config);
+    // 字体在建窗口之前加载，界面状态一开始就按真实的字体度量排版。
+    let fonts = match cpui_render::FontSystem::new(&app::font_set(&config)) {
+        Ok(fonts) => fonts,
+        Err(e) => {
+            eprintln!("winc: 无法初始化渲染：{e}");
+            std::process::exit(1);
+        }
+    };
+    let mut app = App::new(editor, proxy, bench, config, fonts, themes);
     // 第一个窗口出示启动本进程时给出的激活令牌，合成器随之结束启动通知。
     app.set_activation(tokens.for_window(is_wayland(&event_loop)));
     app.watch_git_output();
@@ -286,6 +319,7 @@ pub fn run() {
     (app.editor).set_align_columns(app.config.align_columns != Some(false));
     app.editor.diff_collapse = app.config.diff_collapse_unchanged != Some(false);
     app.state = state;
+    app.vim_restore_history();
     if restored_folder {
         app.restore_launch_group();
     }
@@ -296,15 +330,10 @@ pub fn run() {
         app.announce_new_file();
     }
     // 临时打开（`--wait`、`-`）时不记录现场、不加入最近列表、不备份，下次启动的状态不受影响。
+    // `--diff` 的各对在后台比较，`--wait` 等待其结果（见 `App::diff_resolved`）。
     if args.one_off() {
-        app.open_diffs(&args.diffs);
-        // 要比较的文件都打不开（二进制文件、过大）时同样没有标签可等，直接以失败状态退出。
-        if args.wait && !args.stdin && app.editor.documents.is_empty() {
-            let reason = winc_i18n::t!("cmd-cli-wait-needs-openable-file");
-            eprintln!("winc: {reason}");
-            std::process::exit(1);
-        }
         app.start_one_off(&args);
+        app.open_diffs(&args.diffs);
     } else {
         app.store.state_path = state_path;
         app.backup.root = backup_root;
@@ -347,8 +376,17 @@ pub fn run() {
         eprintln!("winc: {e}");
         std::process::exit(1);
     }
+    if winc.fails_on_exit() {
+        std::process::exit(1);
+    }
+    // 更新程序启动新版本时不再重复启动。
     #[cfg(not(target_os = "macos"))]
-    updates::after_exit();
+    let relaunched = updates::after_exit();
+    #[cfg(target_os = "macos")]
+    let relaunched = false;
+    if !relaunched {
+        relaunch::after_exit();
+    }
 }
 
 /// 按命令行参数打开目录和文件的结果。
@@ -466,17 +504,24 @@ fn is_wayland<T>(_event_loop: &EventLoop<T>) -> bool {
     false
 }
 
-/// 设置界面语言，并让汉字按界面语言的字形显示，返回字形所用的语言是否发生变化。
+/// 设置界面语言，返回汉字字形所用的语言（[`cjk_language`]）是否随之变化。
+///
+/// 返回值为 `true` 时已有的渲染器需要重新加载字体。
+pub(crate) fn set_locale(locale: winc_i18n::Locale) -> bool {
+    let before = cjk_language();
+    winc_i18n::set_locale(locale);
+    cjk_language() != before
+}
+
+/// 返回汉字字形所用的语言，按界面语言决定。
 ///
 /// 界面为中文时使用简体中文字形，界面文字与字形一致；界面为英文时界面上没有汉字，文件中的
-/// 汉字按系统语言选择字形（繁体中文、日文、韩文的地区各用本地字形）。返回值为 `true` 时
-/// 已有的渲染器需要重新加载字体。
-pub(crate) fn set_locale(locale: winc_i18n::Locale) -> bool {
-    winc_i18n::set_locale(locale);
-    winc_render::set_cjk_language(match locale {
+/// 汉字按系统语言选择字形（繁体中文、日文、韩文的地区各用本地字形），返回 `None`。
+pub(crate) fn cjk_language() -> Option<&'static str> {
+    match winc_i18n::locale() {
         winc_i18n::Locale::ZhCn => Some("zh-cn"),
         winc_i18n::Locale::EnUs => None,
-    })
+    }
 }
 
 /// 按系统语言设置推测编码时参考的地区。

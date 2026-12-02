@@ -329,16 +329,20 @@ impl App {
         }
     }
 
-    /// 切换侧栏的显示（`⌘B`、`⌘1` 和顶栏按钮）。
+    /// 通过命令或顶栏按钮切换侧栏的显示。
     ///
-    /// 显示时焦点交给文件树或搜索输入框，隐藏时还给编辑区；焦点在终端里时保持不变。
+    /// 显示或隐藏时保留终端及其输入框的焦点。其他情况下，显示时焦点交给当前侧栏视图，
+    /// 隐藏时焦点回到编辑区。搜索视图未打开目录时保留原焦点。
     pub(in crate::app) fn toggle_sidebar(&mut self) {
         self.set_sidebar(!self.panels.sidebar.visible);
+        if self.focus.in_terminal() {
+            return;
+        }
         self.focus = match (self.panels.sidebar.visible, self.panels.sidebar.view) {
             (true, SidebarView::Files) => Focus::Tree,
-            (true, SidebarView::Search) => Focus::GlobalQuery,
+            (true, SidebarView::Search) if self.editor.workspace.is_some() => Focus::GlobalQuery,
+            (true, SidebarView::Search) => self.focus,
             (true, SidebarView::Commit) => self.commit_view_focus(),
-            (false, _) if self.focus == Focus::Terminal => Focus::Terminal,
             (false, _) => Focus::Editor,
         };
     }
@@ -657,12 +661,21 @@ impl App {
         self.reveal_path(&path);
     }
 
-    /// 当前标签在文件树中对应的路径：文件的路径，差异标签对应的磁盘文件
-    /// （[`DiffView::disk_path`]）；都没有时返回 `None`。
+    /// 当前标签在文件树中对应的路径：打开时选用的写法（[`Document::opened_path`]）仍在打开的
+    /// 目录中且指向该文档时使用该写法，否则使用文档路径；差异标签使用对应的磁盘文件
+    /// （[`DiffView::disk_path`]）。都没有时返回 `None`。
     ///
+    /// [`Document::opened_path`]: winc_editor::Document::opened_path
     /// [`DiffView::disk_path`]: winc_editor::diff_view::DiffView::disk_path
     fn active_tree_path(&self) -> Option<PathBuf> {
         let doc = self.editor.active()?;
+        if let Some(path) = doc.opened_path.as_deref()
+            && let Some(ws) = &self.editor.workspace
+            && ws.folder_of(path).is_some()
+            && doc.path.as_ref() == Some(&self.editor.document_path(path))
+        {
+            return Some(path.to_path_buf());
+        }
         let disk = || doc.diff.as_deref().and_then(|view| view.disk_path());
         doc.path.as_deref().or_else(disk).map(Path::to_path_buf)
     }

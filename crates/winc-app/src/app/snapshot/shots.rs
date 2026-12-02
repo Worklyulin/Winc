@@ -125,8 +125,7 @@ fn snapshot_line_icons() {
 
     for (tag, dark) in [("light", false), ("dark", true)] {
         let p = Palette::for_dark(dark);
-        let mut renderer =
-            Renderer::offscreen(10.0 * 32.0, 32.0, 4.0, p.sidebar_bg, None, None).unwrap();
+        let mut renderer = Renderer::offscreen(10.0 * 32.0, 32.0, 4.0, p.sidebar_bg).unwrap();
         renderer.draw(|frame| {
             let all = Rect::new(0.0, 0.0, 10.0 * 32.0, 32.0);
             frame.rect(all, p.sidebar_bg);
@@ -143,7 +142,7 @@ fn snapshot_line_icons() {
         std::fs::create_dir_all(&dir).unwrap();
         write_png(
             &dir.join(format!("icons-{tag}.png")),
-            renderer.image().unwrap(),
+            renderer.snapshot().unwrap(),
         )
         .unwrap();
     }
@@ -198,10 +197,7 @@ fn snapshot_top_left() {
         app.run(Command::Insert("123".into()));
         for (state, visible) in [("open", true), ("closed", false)] {
             app.set_sidebar(visible);
-            app.frame.renderer = Some(
-                Renderer::offscreen(SIZE.0, SIZE.1, ZOOM, app.palette.frame_bg, None, None)
-                    .unwrap(),
-            );
+            app.frame.renderer = Some(offscreen(&app, SIZE, ZOOM));
             paint(&mut app);
             let mut renderer = app.frame.renderer.take().unwrap();
             renderer.draw(|frame| {
@@ -211,10 +207,10 @@ fn snapshot_top_left() {
                     let x = TRAFFIC_LIGHT_LEFT + i as f32 * 23.0;
                     let y = ISLAND_MARGIN + (TOP_BAR - 14.0) / 2.0;
                     let circle = Rect::new(x, y, 14.0, 14.0);
-                    frame.rect_clipped(circle, Color::hex(color), 7.0, circle);
+                    frame.rect_clipped(circle, 7.0, Color::hex(color), circle);
                 }
             });
-            let image = renderer.image().unwrap();
+            let image = renderer.snapshot().unwrap();
             let (w, h) = ((CROP.0 * ZOOM) as usize, (CROP.1 * ZOOM) as usize);
             let pixels = image
                 .pixels
@@ -222,7 +218,7 @@ fn snapshot_top_left() {
                 .take(h)
                 .flat_map(|row| row[..w].iter().copied())
                 .collect();
-            let crop = Image {
+            let crop = Snapshot {
                 pixels,
                 width: w as u32,
                 height: h as u32,
@@ -391,7 +387,7 @@ fn snapshot_palette_and_definitions() {
         shoot(&mut app, &format!("definitions-{tag}"));
         app.close_picker();
 
-        // `⇧⌘O`：列出当前文档中的符号，选中某项后编辑区随之滚动。截图后删除该文件，
+        // 转到符号：按层级缩进列出当前文档中的符号，选中某项后编辑区随之滚动。截图后删除该文件，
         // 使下一轮循环中前两张截图的文件树不多出该文件。
         let shop = super::editor::navigation::long_python(&dir);
         app.open_path(&shop);
@@ -601,4 +597,55 @@ fn snapshot_disk_conflict() {
     }
 
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 截图：连接远端主机对话框在连接前和连接中各阶段的样子（中文、英文），以及主按钮从「正在
+/// 连接」变宽到「正在安装服务程序」途中的一帧。各阶段在真实连接中一闪而过，这里直接设定阶段，
+/// 检查主按钮按字定宽、放得下每一种字。
+///
+/// `cargo test -p winc-app snapshot_connect_dialog -- --ignored`
+#[test]
+#[ignore = "截图，手动运行"]
+fn snapshot_connect_dialog() {
+    use std::time::Duration;
+
+    use winc_backend::remote::Stage;
+
+    use crate::app::animation::{CONFIRM_MOTION, Clock};
+
+    let stages = [
+        ("idle", None),
+        ("connecting", Some(None)),
+        ("installing", Some(Some(Stage::Uploading))),
+        ("starting", Some(Some(Stage::Starting))),
+    ];
+    // 切换的是整个进程的界面语言，只能单独运行，结束时恢复源语言。
+    for (locale, tag) in [
+        (winc_i18n::Locale::ZhCn, "zh"),
+        (winc_i18n::Locale::EnUs, "en"),
+    ] {
+        winc_i18n::set_locale(locale);
+        for (name, stage) in stages {
+            let mut app = blank_app(false);
+            app.open_connect_dialog("user@example.com", "", false);
+            if let Some(stage) = stage {
+                app.pretend_connecting("user@example.com", stage);
+            }
+            shoot(&mut app, &format!("connect-dialog-{tag}-{name}"));
+        }
+        // 测试中没有窗口，宽度直接跳到终点；过渡途中的一帧用停住的时钟画出。
+        let mut app = blank_app(false);
+        app.open_connect_dialog("user@example.com", "", false);
+        app.pretend_connecting("user@example.com", None);
+        paint(&mut app);
+        let from = app.dialog_layout().confirm.w;
+        app.pretend_connecting("user@example.com", Some(Stage::Uploading));
+        paint(&mut app);
+        let dialog = app.overlays.form_dialog.as_mut().unwrap();
+        let to = dialog.confirm_width.unwrap();
+        let clock = Clock::stopped(CONFIRM_MOTION, Duration::from_millis(40));
+        dialog.confirm_motion = Some((from, to, clock));
+        shoot(&mut app, &format!("connect-dialog-{tag}-growing"));
+    }
+    winc_i18n::set_locale(winc_i18n::Locale::SOURCE);
 }

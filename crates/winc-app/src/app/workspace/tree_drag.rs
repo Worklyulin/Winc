@@ -192,14 +192,15 @@ impl App {
         }
 
         if self
-            .layout
-            .terminal
-            .contains(self.pointer.mouse.0, self.pointer.mouse.1)
+            .terminal_dock_at(self.pointer.mouse.0, self.pointer.mouse.1)
+            .is_some()
         {
             // 拖进终端：插入路径，不移动文件。
-            if self.terminal_takes_drop(self.pointer.mouse.0, self.pointer.mouse.1) {
+            if let Some(group) =
+                self.terminal_drop_group(self.pointer.mouse.0, self.pointer.mouse.1)
+            {
                 for path in &drag.paths {
-                    self.drop_path_on_terminal(path);
+                    self.drop_path_on_terminal(group, path);
                 }
             }
         } else if self.pointer.modifiers.alt_key() {
@@ -298,6 +299,7 @@ impl App {
                 self.set_dir_expanded(index, None);
             }
         } else {
+            self.editor.choose_spelling(path);
             if keep || !self.preview_on_click() {
                 self.open_path(path);
             } else {

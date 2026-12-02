@@ -9,6 +9,7 @@ use winc_config::AutoSave;
 use winc_i18n::t;
 
 use super::*;
+use crate::app::AlertButton;
 use crate::app::settings::{EXPORTED_SETTINGS, SETTINGS_EXTENSIONS};
 use crate::system;
 
@@ -33,6 +34,8 @@ pub enum Pick {
     Open,
     /// 只能选择目录。
     OpenFolder,
+    /// 只能选择目录，从参数指定的目录开始。
+    FolderOf(PathBuf),
     /// 选择目录，初始位置是参数指定的 WSL 发行版的根目录。
     WslFolder(#[cfg_attr(not(windows), allow(dead_code))] String),
     /// 把文档另存为，参数为要保存的文档。
@@ -182,7 +185,7 @@ impl App {
     /// 文件总会打开一个标签，无法打开的在编辑区中说明原因；只打开该文件，还没有打开目录时
     /// 不把它所在的目录当作项目打开（那可能是「下载」或主目录）。目录见 [`Self::open_folder`]。
     /// 文件在预览标签中时，该标签成为普通标签。
-    pub(in crate::app) fn open_path(&mut self, path: &Path) {
+    pub(crate) fn open_path(&mut self, path: &Path) {
         self.open_file(path, false, false);
     }
 
@@ -212,6 +215,11 @@ impl App {
     /// 设置中是否启用了预览标签（`tree.previewOnClick`）。
     pub(in crate::app) fn preview_on_click(&self) -> bool {
         self.config.preview_on_click == Some(true)
+    }
+
+    /// 设置中是否启用了双击关闭标签（`editor.closeTabOnDoubleClick`）。
+    pub(in crate::app) fn close_tab_on_double_click(&self) -> bool {
+        self.config.close_tab_on_double_click == Some(true)
     }
 
     /// 返回预览标签的序号；未启用预览标签、预览标签已关闭或已修改时为 `None`。
@@ -373,6 +381,7 @@ impl App {
     /// `⌘P` 的文件表只更新 `from` 和 `to` 这两项；全局搜索结果重新搜索。
     pub(in crate::app) fn paths_moved(&mut self, from: &Path, to: &Path) {
         self.editor.moved(from, to);
+        self.lsp_documents_changed();
         let relocate = |path: &mut PathBuf| {
             if let Ok(rest) = path.strip_prefix(from) {
                 *path = if rest.as_os_str().is_empty() {
@@ -496,25 +505,7 @@ impl App {
                     self.load_active_in_background();
                 }
             }
-            PlaceholderAction::OpenWithDefaultApp => {
-                // 远端的文件：挂载在本机时（`remote.localFolders`）打开本机上的那一份。
-                let local = if winc_backend::is_remote(&path) {
-                    self.local_folder(&path)
-                } else {
-                    Some(path)
-                };
-                match local {
-                    None => self.notify(NoticeKind::Warning, t!("workspace-remote-local-only")),
-                    Some(path) => {
-                        if let Err(e) = system::open_with_default_app(&path) {
-                            self.notify(
-                                NoticeKind::Error,
-                                t!("workspace-open-default-app-failed", error = e.to_string()),
-                            );
-                        }
-                    }
-                }
-            }
+            PlaceholderAction::OpenWithDefaultApp => self.open_with_default_app(&path),
             PlaceholderAction::Reveal => self.reveal_in_file_manager(&path),
             PlaceholderAction::OpenInBrowser => {}
         }
@@ -523,23 +514,31 @@ impl App {
         self.request_redraw();
     }
 
+    /// 用本机的默认应用打开 `path`；失败时提示原因。
+    ///
+    /// 远端的文件在挂载到本机的目录之内时（配置项 `remote.localFolders`）打开本机上的那一份；
+    /// 没有挂载时说明无法打开。
+    pub(in crate::app) fn open_with_default_app(&mut self, path: &Path) {
+        let Some(path) = self.local_copy(path, t!("workspace-remote-local-only")) else {
+            return;
+        };
+        if let Err(e) = system::open_with_default_app(&path) {
+            self.notify(
+                NoticeKind::Error,
+                t!("workspace-open-default-app-failed", error = e.to_string()),
+            );
+        }
+    }
+
     /// 在系统文件管理器中显示 `path`；失败时提示原因。
     ///
     /// 远端的文件在挂载到本机的目录之内时（配置项 `remote.localFolders`）显示本机上的那一份；
     /// 没有挂载时说明可以怎样设置。
     pub(in crate::app) fn reveal_in_file_manager(&mut self, path: &Path) {
-        let local;
-        let path = if winc_backend::is_remote(path) {
-            let Some(mapped) = self.local_folder(path) else {
-                self.notify(NoticeKind::Warning, t!("workspace-remote-reveal-unmapped"));
-                return;
-            };
-            local = mapped;
-            local.as_path()
-        } else {
-            path
+        let Some(path) = self.local_copy(path, t!("workspace-remote-reveal-unmapped")) else {
+            return;
         };
-        if let Err(e) = system::reveal_in_file_manager(path) {
+        if let Err(e) = system::reveal_in_file_manager(&path) {
             self.notify(
                 NoticeKind::Error,
                 t!(
@@ -916,8 +915,11 @@ impl App {
             let Some(doc) = self.editor.document(id) else {
                 continue;
             };
-            let candidate =
-                doc.is_dirty() && doc.title.is_none() && doc.unwritable_reason().is_none();
+            // 处于临时编辑中（就地重命名）的内容在结束时撤回，不写入文件。
+            let candidate = doc.is_dirty()
+                && doc.title.is_none()
+                && doc.unwritable_reason().is_none()
+                && !doc.in_provisional();
             // 文件已从磁盘上删除：不自动写回，改为提示一次重新创建的方法；文件恢复后被再次删除时
             // 重新提示。
             if candidate && doc.deleted_on_disk() {
@@ -967,6 +969,13 @@ impl App {
         quiet: bool,
         background: bool,
     ) -> bool {
+        // 就地重命名尚未结束：文本中是临时修改，结束时撤回或由服务器的编辑替换。
+        if self.editor.document(id).is_some_and(|d| d.in_provisional()) {
+            if !quiet {
+                self.flash(t!("lsp-renaming"));
+            }
+            return false;
+        }
         // 后台还在存上一次：需要在后台再存的，等这次存完再存一次；需要马上存的，先等这次保存完成，
         // 两次写入不会先后颠倒。
         if self.saving(id) {
@@ -1073,6 +1082,7 @@ impl App {
                 }
                 self.blame_saved(id);
                 self.latex_saved(id);
+                self.lsp_saved(id);
                 self.run_file_saved(id);
                 if saved_as {
                     if let Some((other, _)) = other {
@@ -1101,6 +1111,40 @@ impl App {
         }
     }
 
+    /// 返回活动本地文件的父目录，作为选择目录面板的初始位置。
+    pub(in crate::app) fn search_folder_start(&self) -> Option<&Path> {
+        let path = self.editor.active()?.path.as_deref()?;
+        if winc_backend::is_remote(path) {
+            return None;
+        }
+        path.parent()
+    }
+
+    /// 弹出选择目录的面板，打开在文件中查找的范围；当前是本地文件时从其所在的目录开始。
+    pub(in crate::app) fn pick_search_folder(&mut self) {
+        let kind = self.search_folder_pick();
+        self.pick(kind);
+    }
+
+    /// 弹出提示框，说明在文件中查找需要先打开目录；选「打开目录」时弹出选择目录的面板。
+    pub(in crate::app) fn ask_search_folder(&mut self) {
+        let kind = self.search_folder_pick();
+        let buttons = vec![
+            AlertButton::new(t!("editor-welcome-open-folder")),
+            AlertButton::cancel(t!("common-cancel")),
+        ];
+        let message = t!("workspace-search-no-folder");
+        self.show_alert(message, "", buttons, None, move |index, _| {
+            (index == 0).then(|| UserEvent::Pick(kind.clone()))
+        });
+    }
+
+    /// 选择搜索目录的面板种类。
+    fn search_folder_pick(&self) -> Pick {
+        self.search_folder_start()
+            .map_or(Pick::OpenFolder, |dir| Pick::FolderOf(dir.to_path_buf()))
+    }
+
     /// 弹出系统的打开或另存为面板，选择完成后经事件循环回到 `on_picked`。
     ///
     /// macOS 上是系统的面板；Windows 上是系统的文件对话框；其他 Unix 平台通过 XDG 桌面门户由
@@ -1120,6 +1164,7 @@ impl App {
                     .or_else(|| self.editor.root().map(Path::to_path_buf));
                 (name, dir)
             }
+            Pick::FolderOf(dir) => (String::new(), Some(dir.clone())),
             Pick::KeyFile => (String::new(), crate::app::remote::key_dir()),
             Pick::SaveProject => self.project_save_place(),
             Pick::ExportSettings => (EXPORTED_SETTINGS.to_owned(), None),
@@ -1158,12 +1203,13 @@ impl App {
                     types: SETTINGS_EXTENSIONS,
                 },
                 Pick::OpenFolder
+                | Pick::FolderOf(_)
                 | Pick::WslFolder(_)
                 | Pick::WorktreeFolder
                 | Pick::AddFolder
                 | Pick::Download(_) => Panel::Open {
                     files: false,
-                    dir: None,
+                    dir: dir.as_deref(),
                     types: &[],
                 },
                 Pick::SaveAs(_) | Pick::SaveProject | Pick::ExportSettings => Panel::Save {
@@ -1222,10 +1268,14 @@ impl App {
                     };
                     (choose, t!("workspace-remote-dialog-key-choose"))
                 }
-                Pick::OpenFolder | Pick::WslFolder(_) | Pick::WorktreeFolder | Pick::AddFolder => {
+                Pick::OpenFolder
+                | Pick::FolderOf(_)
+                | Pick::WslFolder(_)
+                | Pick::WorktreeFolder
+                | Pick::AddFolder => {
                     let choose = Choose::Open {
                         directory: true,
-                        dir: None,
+                        dir: dir.as_deref(),
                         types: None,
                     };
                     (choose, t!("cmd-open-folder"))
@@ -1278,7 +1328,9 @@ impl App {
                 Pick::Open | Pick::BackgroundImage => t!("cmd-open-file"),
                 Pick::OpenProject => t!("cmd-open-project"),
                 Pick::KeyFile => t!("workspace-remote-dialog-key-choose"),
-                Pick::OpenFolder | Pick::WorktreeFolder => t!("cmd-open-folder"),
+                Pick::OpenFolder | Pick::FolderOf(_) | Pick::WorktreeFolder => {
+                    t!("cmd-open-folder")
+                }
                 Pick::AddFolder => t!("cmd-add-folder"),
                 Pick::WslFolder(_) => t!("cmd-open-wsl-folder"),
                 Pick::SaveAs(_) => t!("cmd-save-as"),
@@ -1320,6 +1372,7 @@ impl App {
                     | Pick::OpenProject
                     | Pick::ImportSettings => dialog.pick_file(),
                     Pick::OpenFolder
+                    | Pick::FolderOf(_)
                     | Pick::WslFolder(_)
                     | Pick::WorktreeFolder
                     | Pick::AddFolder
@@ -1361,6 +1414,7 @@ impl App {
             Pick::SaveAs(_) => self.closing.continuation.take(),
             Pick::Open
             | Pick::OpenFolder
+            | Pick::FolderOf(_)
             | Pick::WslFolder(_)
             | Pick::WorktreeFolder
             | Pick::AddFolder
@@ -1377,7 +1431,7 @@ impl App {
 
         match kind {
             Pick::Open => self.open_from_outside(&path),
-            Pick::OpenFolder | Pick::WslFolder(_) => self.open_path(&path),
+            Pick::OpenFolder | Pick::FolderOf(_) | Pick::WslFolder(_) => self.open_path(&path),
             Pick::WorktreeFolder => self.worktree_folder_picked(path),
             Pick::AddFolder => self.add_folder(&path),
             Pick::BackgroundImage => self.set_background_image(Some(path)),
@@ -1407,7 +1461,7 @@ impl App {
     pub(in crate::app) fn check_disk(&mut self) {
         self.check_remote();
         self.sync_documents(|_| true);
-        self.git_discover();
+        self.git_rediscover();
         self.restart_exited_watcher();
         // `.git` 在监视范围内时分支、储藏的变化已由监视报告，只补查一次工作区状态；否则（打开的
         // 是仓库中的子目录、工作树或子模块，或没有监视）连同分支、储藏一起重读。

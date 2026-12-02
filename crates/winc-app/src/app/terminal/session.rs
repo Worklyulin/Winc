@@ -70,6 +70,7 @@ impl App {
             .map(|(at, column)| TerminalGroup {
                 tabs: column.len(),
                 share: t.groups.get(at).map_or(1.0, |group| group.share),
+                other_dock: t.editor_at(at).is_none() && t.group_dock(at) == Dock::Other,
                 editor: t.editor_at(at).and_then(|id| {
                     placements
                         .iter()
@@ -86,15 +87,18 @@ impl App {
             shells: (all.iter())
                 .map(|(_, _, shell)| shell.clone().unwrap_or_default())
                 .collect(),
-            open: t.open,
+            open: t.primary.open,
+            other_open: t.other.open && groups.iter().any(|g| g.other_dock),
             height: t.height,
             width: t.width,
-            maximized: t.maximized,
-            dual: t.dual,
-            dual_bottom_open: t.dual && t.dual_bottom_open,
-            dual_right_open: t.dual && t.dual_right_open,
-            dual_first_right: t.dual && t.dual_first_right,
-            groups: if groups.len() > 1 || groups.iter().any(|g| g.editor.is_some()) {
+            maximized: t.primary.maximized,
+            other_maximized: t.other.maximized && groups.iter().any(|g| g.other_dock),
+            right: groups
+                .iter()
+                .any(|g| g.other_dock)
+                .then(|| self.terminal_right()),
+            groups: if groups.len() > 1 || groups.iter().any(|g| g.editor.is_some() || g.other_dock)
+            {
                 groups
             } else {
                 Vec::new()
@@ -192,11 +196,19 @@ impl App {
         t.group_at = 0;
         t.panel_at = 0;
         t.want_groups.clear();
-        if session.groups.len() > 1 || session.groups.iter().any(|g| g.editor.is_some()) {
+        if session.groups.len() > 1
+            || session
+                .groups
+                .iter()
+                .any(|g| g.editor.is_some() || g.other_dock)
+        {
             for (at, group) in session.groups.iter().enumerate() {
                 // 正在用的一栏的标签在 `tabs` 里，这里仍记该栏原来的份额和编辑器标签。
                 let mut restored = groups::TermGroup::empty(group.share);
                 restored.editor = markers.get(at).copied().flatten();
+                if restored.editor.is_none() && group.other_dock {
+                    restored.dock = Dock::Other;
+                }
                 t.groups.push(restored);
                 t.want_groups.extend(std::iter::repeat_n(at, group.tabs));
             }
@@ -209,27 +221,33 @@ impl App {
         if session.width > 0.0 {
             t.width = session.width;
         }
-        t.maximized = session.maximized && !session.dual;
-        t.dual = session.dual;
-        t.dual_bottom_open = session.dual_bottom_open;
-        t.dual_right_open = session.dual_right_open;
-        t.dual_first_right = session.dual_first_right;
-        if t.dual {
-            let panels = t.panel_groups().count();
-            // Earlier dual-mode sessions could retain a visible, empty side after its last tab closed.
-            t.dual_bottom_open &= !t.dual_first_right && panels > 0;
-            t.dual_right_open &= if t.dual_first_right {
-                panels > 0
-            } else {
-                panels > 1
-            };
+        let other = session
+            .groups
+            .iter()
+            .any(|group| group.other_dock && group.editor.is_none());
+        t.primary.maximized = session.maximized;
+        t.primary.grow = None;
+        t.other = DockState {
+            maximized: other && session.other_maximized,
+            ..DockState::default()
+        };
+        if session.open && session.maximized && session.other_open {
+            t.other.maximized = false;
         }
         let editor_sessions = t.groups.iter().any(|group| group.editor.is_some());
-        self.sync_terminal_editor_visibility();
-        if session.open {
-            self.set_terminal_open(true);
+        let (mut open, mut other_open) = (session.open, other && session.other_open);
+        // 保存之后默认位置换了边：对调两侧，各栏回到原来的一侧。
+        if session
+            .right
+            .is_some_and(|right| right != self.terminal_right())
+        {
+            self.terminal.swap_docks();
+            (open, other_open) = (other_open, open);
         }
-        if session.open || editor_sessions {
+        self.sync_terminal_editor_visibility();
+        self.set_terminal_open(open);
+        self.set_dock_open(Dock::Other, other_open);
+        if open || other_open || editor_sessions {
             self.start_terminal();
         }
     }
@@ -244,7 +262,8 @@ impl App {
         let session = self.current_session();
         if let Some(terminal) = session.and_then(|session| session.terminal.clone()) {
             self.restore_terminal(&terminal);
-            self.terminal.motion = None;
+            self.terminal.primary.motion = None;
+            self.terminal.other.motion = None;
         }
     }
 }

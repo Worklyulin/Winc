@@ -8,7 +8,6 @@ editor-reading-progress = Reading “{ $name }”… { $percent }%
 editor-reading-failed = Couldn’t load “{ $name }”
 editor-open-in-browser = View in Browser
 editor-open-anyway = Open as Text
-editor-open-with-default-app = Open with Default App
 editor-retry = Retry
 editor-welcome-open = Open File or Folder
 editor-welcome-open-file = Open File
@@ -49,6 +48,7 @@ editor-word-wrap-on-table = Column-aligned tables can’t be wrapped; turn off �
 editor-word-wrap-on = Word wrap on
 editor-word-wrap-off = Word wrap off
 editor-fold-large = The file is too large to fold
+editor-bracket-guides-large = The file is too large to show bracket pair guides
 editor-large-whole-file = The file is too large for this operation on the whole file
 
 ## Bookmarks, symbols, definitions, and usages.
@@ -140,6 +140,8 @@ editor-moved-while-saving = The file was moved while it was being saved
 editor-large-cannot-compare = The file is too large to compare
 editor-compare-no-text = This tab has no text to compare
 editor-compare-clipboard-empty = The clipboard has no text
+editor-compare-changed = The files changed after they were compared. The comparison was refreshed.
+editor-compare-copy-edited = The file was edited after the copy. Undo it in the file’s tab.
 editor-compare-clipboard-too-large = The clipboard text is too large to compare
 editor-compare-clipboard-identical = “{ $name }” matches the clipboard
 editor-compare-clipboard-identical-selection = The selection matches the clipboard
@@ -242,6 +244,14 @@ editor-vim-help-supported = supported
 editor-vim-help-unsupported = unsupported
 editor-vim-help-ex = Command-line commands (the bracketed part is optional)
 editor-vim-help-options = Options for :set (abbreviation in parentheses)
+editor-vim-help-lists = Lists and read-only views (file tree, search results, outline, commit list, Git log, read-only previews)
+editor-vim-help-list-move = Move up and down
+editor-vim-help-list-ends = Move to the first or last row
+editor-vim-help-list-page = Page down or up
+editor-vim-help-list-fold = Collapse or expand (lists only)
+editor-vim-help-list-open = Open (lists only)
+editor-vim-help-list-focus = Move focus between the sidebar, editor and terminal
+editor-vim-help-tree = File tree
 editor-vim-key-notice = { $key } was handled by Vim, so { $action } didn’t run
 
 ## Copy and paste.
@@ -266,6 +276,8 @@ editor-paste-image-markdown-only = Images can only be pasted into Markdown files
 editor-paste-image-save-failed = Couldn’t save the image: { $error }
 editor-paste-clipboard-empty = The clipboard is empty
 editor-paste-clipboard-unavailable = Couldn’t write to the system clipboard
+editor-copied-image = Copied image
+editor-copy-image-failed = Couldn’t copy the image: { $error }
 editor-paste-copy-name = { $stem } copy{ $ext }
 editor-paste-copy-name-numbered = { $stem } copy { $number }{ $ext }
 

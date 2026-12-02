@@ -753,8 +753,10 @@ fn a_connection_that_cannot_start_the_server_reports_why() {
     );
 
     // 上传的内容不是可以运行的程序：启动失败，而不是停在等待应答上；原因取自错误输出。
+    // 样本指定不存在的解释器，内核以 `ENOENT` 拒绝执行，`sh` 不会把内容当作脚本运行，
+    // 结果与 `PATH` 中有哪些命令无关。
     let mut broken = deployment(dir.join("broken").to_str().unwrap(), "0af3");
-    broken.programs[0].content = b"not a program".to_vec();
+    broken.programs[0].content = b"#!/nonexistent/interpreter\n".to_vec();
     let error = Connection::deploy(bootstrap(&broken), &broken, &remote::Abort::default());
     let error = error.unwrap_err();
     assert!(
@@ -1190,8 +1192,8 @@ fn an_unread_stream_stops_at_the_window_and_resumes_when_read() {
     let target = connect("paced");
     let dir = scratch("paced");
     let far = through(&target, &dir);
-    // 共 16 MiB，每写出 4 KiB 在文件里记一次进度。
-    let script = "i=0; while [ $i -lt 4096 ]; do head -c 4096 /dev/zero; i=$((i+1)); \
+    // 共 16 MiB，每写出 64 KiB 在文件里记一次进度。
+    let script = "i=0; while [ $i -lt 256 ]; do head -c 65536 /dev/zero; i=$((i+1)); \
                   echo $i > progress; done";
     let mut running = remote::spawn(&far, &sh(script)).unwrap();
     let progress = || {
@@ -1214,8 +1216,8 @@ fn an_unread_stream_stops_at_the_window_and_resumes_when_read() {
             seen = (now, Instant::now());
         }
     }
-    // 上限 2 MiB，加上两端管道里的：远不到全部的 4096 次。
-    assert!((1..1024).contains(&seen.0), "停在第 {} 次", seen.0);
+    // 上限 2 MiB，加上两端管道里的：远不到全部的 256 次。
+    assert!((1..64).contains(&seen.0), "停在第 {} 次", seen.0);
 
     let mut total = 0;
     let mut buffer = vec![0; 64 << 10];
@@ -1227,9 +1229,9 @@ fn an_unread_stream_stops_at_the_window_and_resumes_when_read() {
         assert!(buffer[..read].iter().all(|&byte| byte == 0));
         total += read;
     }
-    assert_eq!(total, 4096 * 4096);
+    assert_eq!(total, 256 * 65536);
     assert_eq!(running.code(), Some(Some(0)));
-    assert_eq!(progress(), 4096);
+    assert_eq!(progress(), 256);
     remote::disconnect(&target);
 }
 

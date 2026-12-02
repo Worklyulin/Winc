@@ -170,6 +170,8 @@ pub(crate) struct TermTab {
     pub ended: Option<TabEnd>,
     /// 从菜单选的 shell 的启动命令；`None` 是默认 shell。
     pub shell: Option<String>,
+    /// 启动此终端时连接的 SSH 主机；本机、WSL 和任务终端为 `None`。
+    pub(crate) remote_target: Option<winc_backend::Target>,
     /// 标签运行的配置；普通的 shell 标签为 `None`。
     pub run: Option<winc_config::RunConfig>,
     /// 程序退出后重新运行配置。
@@ -310,6 +312,7 @@ impl TermTab {
             process: String::new(),
             ended: None,
             shell: None,
+            remote_target: None,
             run: None,
             rerun: false,
             stopped: false,
@@ -346,10 +349,14 @@ impl TermTab {
 
     /// 应用一帧。
     ///
-    /// 往上翻着的时候新输出进了回滚缓冲，翻的行数跟着加，看着的内容不动；宽度变化引起重排时
-    /// 按比例保留位置。
+    /// 向上翻阅时保留视口位置。高度变化时按当前首行定位，宽度变化重排行号时按比例换算。
     pub fn apply(&mut self, frame: Frame) {
         let rows = usize::from(frame.rows);
+        let same_screen = frame.modes.has(Modes::ALT_SCREEN) == self.modes.has(Modes::ALT_SCREEN);
+        let scrolled = self.scroll > 0 || self.scroll_frac > 0.0;
+        let height_changing = self.rows.len() != rows || self.grid_rows() != self.rows.len();
+        let anchor =
+            (scrolled && same_screen && !frame.full && height_changing).then(|| self.top());
         if frame.full || self.rows.len() != rows {
             self.rows = vec![Line::default(); rows];
         }
@@ -361,21 +368,19 @@ impl TermTab {
             // 行数，看着的内容大致不动；回滚缓冲被清空时回到底部。
             let old = self.history.1.saturating_sub(self.history.0).max(1);
             let new = frame.history.1.saturating_sub(frame.history.0);
-            let same_screen =
-                frame.modes.has(Modes::ALT_SCREEN) == self.modes.has(Modes::ALT_SCREEN);
             self.scroll = if same_screen {
                 (self.scroll as u128 * u128::from(new) / u128::from(old)) as usize
             } else {
                 0
             };
             self.scroll_frac = 0.0;
-        } else if frame.modes.has(Modes::ALT_SCREEN) != self.modes.has(Modes::ALT_SCREEN) {
+        } else if !same_screen {
             // 换了一屏：往上翻的位置、选区都是另一屏的，回到底部。
             self.selection = None;
             self.scroll = 0;
             self.scroll_frac = 0.0;
             self.scroll_rest = 0.0;
-        } else if self.scroll > 0 || self.scroll_frac > 0.0 {
+        } else if scrolled && anchor.is_none() {
             let grown = frame.history.1.saturating_sub(self.history.1);
             self.scroll += grown as usize;
         }
@@ -403,6 +408,11 @@ impl TermTab {
         self.keyboard = frame.keyboard;
         self.history = frame.history;
         self.cleared = frame.cleared;
+        if let Some(line) = anchor {
+            self.scroll = self
+                .max_scroll()
+                .saturating_sub(self.display_of(line) as usize);
+        }
         self.clamp_scroll();
         self.prune();
         if !frame.full {
@@ -498,6 +508,18 @@ impl TermTab {
             self.rows.len()
         } else {
             self.shown
+        }
+    }
+
+    /// 更新网格尺寸。向上翻阅时保留当前首行，跟随输出时按新的可用行数从末尾排列。
+    pub fn set_view_size(&mut self, rows: usize, slack: f32) {
+        let anchor = (self.grid_rows() != rows && (self.scroll > 0 || self.scroll_frac > 0.0))
+            .then(|| self.view_top());
+        self.shown = rows;
+        self.slack = slack;
+        if let Some(top) = anchor {
+            self.scroll = self.max_scroll().saturating_sub(top as usize);
+            self.clamp_scroll();
         }
     }
 
@@ -720,9 +742,8 @@ impl TermTab {
         layout
     }
 
-    /// 面板的行数和屏幕不一样时（新的尺寸还没换上，见 `shown`），按辅助进程重排的规则排：主屏
-    /// 下面没有内容的行去掉，从剩下的最后一行往上排，光标那一行不出网格，清屏前的行不拉回；
-    /// 备用屏顶着上面排。
+    /// 面板行数和屏幕不同时，按辅助进程重排的规则预排。主屏从最后一行内容向上排列，保留可见光标
+    /// 和内容中的光标所在行，清屏前的行不拉回。备用屏从上沿排列。
     ///
     /// 重排好的屏幕回来时每一行都在原来的地方。
     fn preview_end(&self, layout: &Layout) -> u64 {
@@ -734,11 +755,16 @@ impl TermTab {
         if self.modes.has(Modes::ALT_SCREEN) {
             return screen + grid;
         }
-        let cursor = usize::from(self.cursor.row);
-        let used = self
+        let last_content = self
             .rows
             .iter()
-            .rposition(|line| !line.text.is_empty() || line.wrapped)
+            .rposition(|line| !line.text.is_empty() || line.wrapped);
+        let cursor = usize::from(self.cursor.row);
+        // 隐藏的光标停在内容下方时，按最后一行内容定位视口。
+        let cursor = last_content
+            .filter(|_| !self.cursor.visible)
+            .map_or(cursor, |last| cursor.min(last));
+        let used = last_content
             .map_or(0, |i| i + 1)
             .max(cursor + 1)
             .min(self.rows.len());
@@ -952,10 +978,20 @@ impl TermTab {
         let range = match s.unit {
             Unit::Char => (from, to),
             Unit::Word => {
-                let start = self.word_at(from).map_or(from, |(start, _)| start);
-                let end = self.word_at(to).map_or(
-                    Point {
-                        col: to.col + 1,
+                let start = self.word_at(from).map_or_else(
+                    || Point {
+                        col: self
+                            .char_span(from.line, from.col)
+                            .map_or(from.col, |(s, _)| s),
+                        ..from
+                    },
+                    |(start, _)| start,
+                );
+                let end = self.word_at(to).map_or_else(
+                    || Point {
+                        col: self
+                            .char_span(to.line, to.col)
+                            .map_or_else(|| to.col.saturating_add(1), |(_, e)| e),
                         ..to
                     },
                     |(_, end)| end,
@@ -986,6 +1022,31 @@ impl TermTab {
         let start = if line == from.line { from.col } else { 0 };
         let end = if line == to.line { to.col } else { usize::MAX };
         (start < end).then_some((start, end))
+    }
+
+    /// 鼠标所在位置 `at`（以格为单位，带小数）对应的整字边界。
+    ///
+    /// 落在字符的左半边取起点、右半边取终点：窄字符在半格处切换，宽字符在两格
+    /// 之间切换，不会停在宽字符中间；行还没取回来或超出内容末尾时按单格四舍五入。
+    pub(super) fn char_boundary(&self, line: u64, at: f32) -> usize {
+        if at <= 0.0 {
+            return 0;
+        }
+        match self.char_span(line, at.floor() as usize) {
+            Some((start, end)) if at < (start + end) as f32 * 0.5 => start,
+            Some((_, end)) => end,
+            None => at.round() as usize,
+        }
+    }
+
+    /// 第 `line` 行第 `col` 格所在字符的格范围（起点，终点），终点不含。
+    ///
+    /// 行还没取回来或 `col` 超出内容末尾时返回 `None`。
+    fn char_span(&self, line: u64, col: usize) -> Option<(usize, usize)> {
+        let row = self.line(line)?;
+        let cells = cell_chars(&row.text);
+        let &(start, width, _) = cells.iter().find(|&&(start, w, _)| col < start + w)?;
+        Some((start, start + width))
     }
 
     /// 选中的文字：软换行的行接起来不加换行，其余行去掉行尾空格、用换行分开。

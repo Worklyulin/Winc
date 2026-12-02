@@ -65,15 +65,6 @@ impl ToolPlans {
     }
 }
 
-#[cfg(test)]
-impl ToolPlans {
-    /// 标记为有一次计算正在后台进行，使缺少的选择暂不交给后台（测试用：模拟结果尚未送回）。
-    #[cfg_attr(not(unix), allow(dead_code))] // 只有 Unix 上的格式化测试用到
-    pub(in crate::app) fn hold(&mut self) {
-        self.running = true;
-    }
-}
-
 /// 后台为格式化页的一行算出的工具选择。
 #[derive(Debug, Clone)]
 struct Chosen {
@@ -101,7 +92,10 @@ impl App {
         let listed = &self.settings.listed;
         let rows = (listed.format.iter().map(|&id| (Task::Format, id)))
             .chain(listed.fix.iter().map(|&id| (Task::Fix, id)));
-        self.settings.tool_rows = rows
+        // 语言服务器页的行另行计算（见 `refresh_lsp_rows`），保留不动。
+        let lsp = |(setting, _): &(Setting, FormatRow)| matches!(setting, Setting::LspCommand(_));
+        self.settings.tool_rows.retain(lsp);
+        let rows: Vec<_> = rows
             .filter_map(|(task, id)| {
                 let command = task_commands(&project, task).get(id).cloned();
                 let language = winc_syntax::find(id)?;
@@ -112,6 +106,7 @@ impl App {
                 Some((tool_setting_of(task, id), row))
             })
             .collect();
+        self.settings.tool_rows.extend(rows);
         self.plan_tools(&project);
         self.probe_wsl_tools(&dir);
     }
@@ -459,6 +454,10 @@ impl App {
     /// 「添加语言…」的菜单列出还没有列出的语言；「排除的语言」的菜单列出已列出的语言
     /// （被排除的打勾）；某种语言的工具行的菜单列出该语言可用的格式化（修复）工具。
     pub(in crate::app) fn settings_open_menu(&mut self, setting: Setting) {
+        // 「新建主题」没有菜单，直接新建。
+        if let Setting::NewTheme(dark) = setting {
+            return self.new_theme(dark);
+        }
         let Some(row) = self.settings_layout().row(setting).copied() else {
             return;
         };
@@ -474,6 +473,8 @@ impl App {
             // 右边对齐控件：不长于控件时与控件同宽，字体名更长时向左展开。
             Setting::Language
             | Setting::RenderWhitespace
+            | Setting::BracketGuides
+            | Setting::BracketGuidesHorizontal
             | Setting::VimClipboard
             | Setting::VimKey(_)
             | Setting::GitOpenWorktree
@@ -484,11 +485,13 @@ impl App {
             | Setting::FindInFiles
             | Setting::AutoSave
             | Setting::CursorStyle
+            | Setting::TerminalCursorStyle
             | Setting::SmoothCaret
             | Setting::Zoom
             | Setting::BackgroundImage
             | Setting::BackgroundFit
             | Setting::TextWidth
+            | Setting::SplitPreviewPosition
             | Setting::DefaultLanguage
             | Setting::TerminalPosition
             | Setting::TerminalTabPosition
@@ -501,6 +504,9 @@ impl App {
                 let target = match setting {
                     Setting::Language => MenuTarget::Locale,
                     Setting::RenderWhitespace => MenuTarget::Whitespace,
+                    Setting::BracketGuides | Setting::BracketGuidesHorizontal => {
+                        MenuTarget::BracketGuides(setting)
+                    }
                     Setting::VimClipboard => MenuTarget::VimClipboard,
                     Setting::VimKey(c) => MenuTarget::VimKey(c),
                     Setting::GitOpenWorktree => MenuTarget::OpenWorktree,
@@ -510,12 +516,15 @@ impl App {
                     Setting::DropFolder => MenuTarget::DropFolder,
                     Setting::FindInFiles => MenuTarget::SearchStyle,
                     Setting::AutoSave => MenuTarget::AutoSave,
-                    Setting::CursorStyle => MenuTarget::CursorStyle,
+                    Setting::CursorStyle | Setting::TerminalCursorStyle => {
+                        MenuTarget::CursorStyle(setting)
+                    }
                     Setting::SmoothCaret => MenuTarget::SmoothCaret,
                     Setting::Zoom => MenuTarget::Zoom,
                     Setting::BackgroundImage => MenuTarget::BackgroundImage,
                     Setting::BackgroundFit => MenuTarget::BackgroundFit,
                     Setting::TextWidth => MenuTarget::TextWidth,
+                    Setting::SplitPreviewPosition => MenuTarget::SplitPreviewPosition,
                     Setting::DefaultLanguage => MenuTarget::DefaultLanguage,
                     Setting::TerminalPosition => MenuTarget::TerminalPosition,
                     Setting::TerminalTabPosition => MenuTarget::TerminalTabPosition,
@@ -527,8 +536,19 @@ impl App {
                 let (_, y) = menu_below(row.control);
                 return self.open_context_menu(target, (row.control.right(), y));
             }
-            Setting::FormatCommand(id) => (MenuTarget::Tool(Task::Format, id), row.control),
-            Setting::FixCommand(id) => (MenuTarget::Tool(Task::Fix, id), row.control),
+            Setting::AddLspLanguage => (MenuTarget::AddLspLanguage, row.row.inset(4.0, 4.0)),
+            // 命令的菜单与其他选项的菜单相同：右边与控件对齐，向左展开，不超出设置卡片。
+            Setting::LspCommand(_) | Setting::FormatCommand(_) | Setting::FixCommand(_) => {
+                let target = match setting {
+                    Setting::LspCommand(id) => MenuTarget::LspServer(id),
+                    Setting::FormatCommand(id) => MenuTarget::Tool(Task::Format, id),
+                    Setting::FixCommand(id) => MenuTarget::Tool(Task::Fix, id),
+                    _ => return,
+                };
+                self.settings.selected = setting;
+                let (_, y) = menu_below(row.control);
+                return self.open_context_menu(target, (row.control.right(), y));
+            }
             Setting::TerminalShell => (MenuTarget::DefaultShell, row.control),
             _ if setting.is_text_field() => return self.settings_start_editing(setting),
             Setting::Updates => return self.settings_check_updates(),

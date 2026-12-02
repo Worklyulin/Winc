@@ -3,7 +3,8 @@
 use super::*;
 
 impl App {
-    /// 创建应用状态：窗口、渲染器和字体度量在窗口创建后才会填入。
+    /// 创建应用状态：字体为按 `config` 加载的 `fonts`（见 [`font_set`]），窗口和渲染器在窗口
+    /// 创建后才会填入。
     ///
     /// `proxy` 为事件循环的代理，测试中传 `None`。
     pub fn new(
@@ -11,6 +12,8 @@ impl App {
         proxy: Option<crate::winc::WindowProxy>,
         bench: Bench,
         config: Config,
+        fonts: FontSystem,
+        themes: Arc<Themes>,
     ) -> Self {
         // 启动时打开的目录在界面创建之前读入，此处补充设置文件树的显示方式。
         let compact = config.compact_folders != Some(false);
@@ -35,21 +38,17 @@ impl App {
             }
             files
         };
+        let font_system = fonts;
         let fonts = ViewFonts::of(&config);
-        // 实际度量值（逻辑像素）要在创建窗口、加载字体之后才能得到，此前使用占位值。
-        let placeholder = Metrics {
-            ascent: 12.0,
-            descent: 3.0,
-            cell: 8.0,
-            x_height: 6.5,
-            cap_height: 9.0,
-        };
+        let metrics = crate::app::lifecycle::TextMetrics::of(&font_system, &fonts);
         let panel_visible = editor.workspace.is_some();
         // 主题以配置为准；配置中没有时参考环境变量 `WINC_THEME`（见 `forced_theme`）。
         let theme_choice = config.theme.unwrap_or(ThemeChoice::Auto);
-        let vim = (config.vim_enabled == Some(true)).then(Box::default);
+        let dark = forced_theme(&theme_choice) != Some(Theme::Light);
+        let slot = super::appearance::configured_theme_slot(&config, &themes, dark);
+        let palette = Arc::clone(&themes.list(dark)[slot].palette);
 
-        Self {
+        let mut app = Self {
             editor,
             terminal: terminal::TerminalPanel::default(),
             run: terminal::run::RunConfigs::default(),
@@ -63,18 +62,15 @@ impl App {
             config,
             theme_choice,
             state: State::default(),
+            lsp: Default::default(),
             backup: backup::BackupState::default(),
             opened_terminal: None,
             one_off: Default::default(),
-            palette: DARK_THEMES[0].palette,
+            palette,
+            themes,
+            themes_edited_at: None,
             fonts,
-            metrics: crate::app::lifecycle::TextMetrics {
-                ui: placeholder,
-                mono: placeholder,
-                cell: placeholder.cell,
-                terminal: placeholder,
-                terminal_cell: placeholder.cell,
-            },
+            metrics,
             focus: Focus::Editor,
             pointer: crate::app::input::Pointer {
                 hover: Hover::None,
@@ -84,11 +80,14 @@ impl App {
                 mouse: (0.0, 0.0),
                 drag: Drag::None,
                 last_click: None,
+                pressed_tab: None,
                 title_click: None,
+                expand_tab: None,
                 close_pressed: None,
                 control_pressed: None,
                 cursor_icon: CursorIcon::Default,
                 drag_scrolled_at: None,
+                text_drag_doc: None,
                 cursor_inside: false,
             },
             touch: Default::default(),
@@ -180,7 +179,7 @@ impl App {
             preview_tab: None,
             startup_file: None,
             clipboard: Default::default(),
-            vim,
+            vim: None,
             bars: crate::app::editor::InputBars {
                 search: Search::default(),
                 find: Default::default(),
@@ -205,6 +204,7 @@ impl App {
                 saves: Default::default(),
                 loads: Default::default(),
                 file_work: Default::default(),
+                compares: Default::default(),
                 ordered: None,
             },
             history: crate::app::workspace::History {
@@ -231,9 +231,10 @@ impl App {
             ask_on_quit: Arc::new(AtomicBool::new(false)),
             deleted_told: HashSet::new(),
             auto_save_watch: Default::default(),
-            notice: Default::default(),
+            notices: Default::default(),
             frame: crate::app::lifecycle::FrameState {
                 renderer: None,
+                fonts: font_system,
                 next_frame: None,
                 #[cfg(any(target_os = "macos", windows))]
                 display_link: None,
@@ -253,11 +254,14 @@ impl App {
             opening: crate::app::lifecycle::Opening {
                 cascade: None,
                 fullscreen: false,
-                glyphs_from: None,
                 #[cfg(all(unix, not(target_os = "macos")))]
                 activation: None,
             },
+        };
+        if app.config.vim_enabled == Some(true) {
+            app.vim_apply_config();
         }
+        app
     }
 
     /// 注册 macOS 的系统回调：菜单栏的「设置…」「更新日志」、右键菜单和目录菜单的选中项、`⌘Q`
@@ -377,5 +381,61 @@ fn formatter() -> winc_editor::format::Formatter {
         winc_editor::format::Formatter::with_vars(vars)
     } else {
         winc_editor::format::Formatter::default()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    // 字体系统只能在创建它的线程中使用。
+    static DEFAULT_SET: FontSet = font_set(&Config::default());
+    static DEFAULT_FONTS: std::cell::OnceCell<FontSystem> = const { std::cell::OnceCell::new() };
+}
+
+/// 当前字体系统是否由测试共用。
+#[cfg(test)]
+pub(super) fn is_cached_test_font(fonts: &FontSystem) -> bool {
+    DEFAULT_FONTS.with(|slot| slot.get().is_some_and(|f| f.revision() == fonts.revision()))
+}
+
+#[cfg(test)]
+impl App {
+    /// 创建测试用的应用状态，没有事件循环，字体按 `config` 加载。
+    ///
+    /// # Panics
+    ///
+    /// 找不到可用字体时 panic。
+    pub(crate) fn for_test(editor: Editor, config: Config) -> Self {
+        Self::for_test_with(editor, config, |set| FontSystem::new(set).unwrap())
+    }
+
+    /// 创建测试应用，若尚无可复用的默认字体，由 `load` 加载。
+    ///
+    /// # Panics
+    ///
+    /// `load` 无法加载字体时可以 panic。
+    pub(in crate::app) fn for_test_with(
+        editor: Editor,
+        config: Config,
+        load: impl FnOnce(&FontSet) -> FontSystem,
+    ) -> Self {
+        use std::sync::LazyLock;
+
+        static BUILT_IN_THEMES: LazyLock<Arc<Themes>> =
+            LazyLock::new(|| Arc::new(Themes::built_in()));
+
+        let set = font_set(&config);
+        let fonts = if DEFAULT_SET.with(|default| set == *default) {
+            DEFAULT_FONTS.with(|slot| slot.get_or_init(|| load(&set)).clone())
+        } else {
+            load(&set)
+        };
+        Self::new(
+            editor,
+            None,
+            Bench::from_env(),
+            config,
+            fonts,
+            Arc::clone(&BUILT_IN_THEMES),
+        )
     }
 }

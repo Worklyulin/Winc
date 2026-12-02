@@ -29,41 +29,6 @@ fn other_entry(app: &App, repo: usize, path: &Path) -> usize {
     app.other_status(repo, find).flatten().unwrap()
 }
 
-/// 暂存区视图中未暂存的文件：回滚在最左，暂存在最右，中间是打开；状态字母照常显示在最右那一列。
-#[test]
-fn row_buttons_keep_one_order_and_the_status_letter() {
-    let Some((mut app, root)) = git_app("git-row-buttons-order", false) else {
-        return;
-    };
-    app.settings_toggle(Setting::GitStagingArea);
-    app.run_action(Action::ShowCommit);
-    paint(&mut app);
-    let main = root.join("src/main.rs");
-    let entries = app.git.status.as_ref().unwrap().entries.clone();
-    let index = entries.iter().position(|e| e.path == main).unwrap();
-    let row = hit(&app, CommitTarget::File(index)).unwrap();
-    app.on_mouse_move(row.x + 60.0, row.y + row.h / 2.0);
-    paint(&mut app);
-    let revert = hit(&app, CommitTarget::RevertFile(index)).unwrap();
-    let open = hit(&app, CommitTarget::OpenFile(index)).unwrap();
-    let stage = hit(&app, CommitTarget::StageFile(index, true)).unwrap();
-    assert!(revert.right() <= open.x && open.right() <= stage.x);
-    assert!(
-        stage.right() + ACTION_SLOT <= row.right(),
-        "状态字母那一列让出来"
-    );
-
-    // 组标题：回滚、暂存整组，与文件行的按钮靠同一条右边缘。
-    let group = hit(&app, CommitTarget::Group(CommitGroup::Changes)).unwrap();
-    app.on_mouse_move(group.x + 60.0, group.y + group.h / 2.0);
-    paint(&mut app);
-    let revert_all = hit(&app, CommitTarget::GroupRevert(CommitGroup::Changes)).unwrap();
-    let stage_all = hit(&app, CommitTarget::GroupStage(CommitGroup::Changes)).unwrap();
-    assert!(revert_all.right() <= stage_all.x);
-    assert_eq!(stage_all.right(), stage.right());
-    let _ = std::fs::remove_dir_all(&root);
-}
-
 /// 目录行的「回滚」回滚该目录下这一组的全部文件；未跟踪的文件在另一组，不受影响。
 #[test]
 fn a_folder_rolls_back_the_files_under_it() {

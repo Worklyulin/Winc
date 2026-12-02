@@ -51,6 +51,12 @@ impl State {
 /// 由程序维护的运行状态：最近目录、各目录的现场和项目工具选择。
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct State {
+    /// 用户启用过的语言服务器，每项是项目根目录、可执行文件和参数组成的标识。
+    ///
+    /// 语言服务器可能运行项目中的代码；只有列在这里的服务器才能不经询问自动启动。
+    pub lsp_approved: Vec<String>,
+    /// 已关闭语言服务器启用提示的项目根目录。
+    pub lsp_ignored: Vec<PathBuf>,
     /// 最近打开的目录，最新的在前，不重复。
     pub recent: Vec<PathBuf>,
     /// 最近打开的文件，最新的在前，不重复；所有窗口共用。
@@ -81,6 +87,8 @@ pub struct State {
     pub commit_all_repositories: Option<bool>,
     /// Git 日志左侧是否显示分支面板；`None`（没有选过）时显示。所有窗口共用，下次启动沿用。
     pub log_branches: Option<bool>,
+    /// Git 日志是否显示提交详情栏，`None`（没有选过）时显示。所有窗口共用，下次启动沿用。
+    pub log_details: Option<bool>,
     /// Git 日志详情里改动的文件是否按目录分组；`None`（没有选过）时同提交视图（`commit_tree`）。
     /// 所有窗口共用，下次启动沿用。
     pub log_files_tree: Option<bool>,
@@ -134,7 +142,7 @@ pub struct State {
     /// 目录进入这一段时选一个其他目录未使用的颜色，之后保持不变，使项目名旁和最近项目菜单中
     /// 始终显示同一种颜色。
     badges: Vec<(PathBuf, usize)>,
-    /// 工作区的窗口颜色，按目录（包括远端虚拟路径）分别保存。
+    /// 各工作区选择的窗口颜色。
     workspace_colors: BTreeMap<PathBuf, usize>,
     /// 用户对项目自带格式化工具（位于 `node_modules/.bin` 等目录）的确认结果，最近的在前。
     ///
@@ -219,6 +227,10 @@ pub struct Session {
     pub project: Option<PathBuf>,
     /// 打开着的标签中用户设为只读的文件。
     pub readonly: Vec<PathBuf>,
+    /// 打开着的标签中用户选择了语言的文件，及所选语言的 id。
+    pub languages: Vec<(PathBuf, String)>,
+    /// 打开着的标签中用户经「通过编码重新打开」选择了编码的文件，及所选编码的名字。
+    pub encodings: Vec<(PathBuf, String)>,
     /// 窗口是否把全部标签设为只读。
     pub readonly_all: bool,
     /// 侧栏是否收起；没有记录过的目录为 `false`，打开时显示文件树。
@@ -253,14 +265,13 @@ pub struct TerminalSession {
     pub width: f32,
     /// 面板是否最大化（铺满编辑区）。
     pub maximized: bool,
-    /// 同时显示底部和右侧终端面板。
-    pub dual: bool,
-    /// 双区域模式下底部是否展开。
-    pub dual_bottom_open: bool,
-    /// 双区域模式下右侧是否展开。
-    pub dual_right_open: bool,
-    /// 没有底部组时第一组是否属于右侧。
-    pub dual_first_right: bool,
+    /// 另一侧面板的展开状态。
+    pub other_open: bool,
+    /// 另一侧面板的最大化状态。
+    pub other_maximized: bool,
+    /// 保存时默认面板是否在编辑区右边；只在另一侧面板有终端时记录。恢复时默认位置已经换了边，
+    /// 按它对调两侧，各栏回到原来的一侧。
+    pub right: Option<bool>,
     /// 终端各栏，按存储顺序；各栏的 shell 在 `tabs` 中依次接在一起。单个面板栏时为空。
     pub groups: Vec<TerminalGroup>,
 }
@@ -463,29 +474,52 @@ impl State {
                     let names = names.iter().map(|n| n.as_str().unwrap_or_default());
                     names.map(str::to_owned).collect()
                 });
-                let groups = read_terminal_groups(t, tabs.len());
+                let mut groups = read_terminal_groups(t, tabs.len());
+                let flag = |key| t.get(key).and_then(Json::as_bool);
+                let legacy_dual = flag("dual") == Some(true);
+                let open = flag("open").unwrap_or(false);
+                // 旧格式固定将第一个停靠栏放在底部，除非当时只剩右侧。
+                let (open, other_open, right) = if legacy_dual {
+                    if groups.is_empty() && !tabs.is_empty() {
+                        groups.push(TerminalGroup {
+                            tabs: tabs.len(),
+                            share: 1.0,
+                            editor: None,
+                            other_dock: false,
+                        });
+                    }
+                    let mut on_right = flag("dualFirstRight").unwrap_or(false);
+                    let mut has_bottom = false;
+                    let mut has_right = false;
+                    for group in groups.iter_mut().filter(|group| group.editor.is_none()) {
+                        group.other_dock = on_right;
+                        has_right |= on_right;
+                        has_bottom |= !on_right;
+                        on_right = true;
+                    }
+                    (
+                        open && has_bottom && flag("dualBottomOpen").unwrap_or(true),
+                        open && has_right && flag("dualRightOpen").unwrap_or(true),
+                        Some(false),
+                    )
+                } else {
+                    (open, flag("otherOpen").unwrap_or(false), flag("right"))
+                };
                 (!tabs.is_empty()).then(|| TerminalSession {
                     active: number("active").map_or(0, |n| (n as usize).min(tabs.len() - 1)),
                     tabs,
                     names: names.unwrap_or_default(),
                     shells: shells.unwrap_or_default(),
-                    open: t.get("open").and_then(Json::as_bool).unwrap_or(false),
+                    open,
                     height: number("height").unwrap_or(0.0) as f32,
                     width: number("width").unwrap_or(0.0) as f32,
                     maximized: t.get("maximized").and_then(Json::as_bool).unwrap_or(false),
-                    dual: t.get("dual").and_then(Json::as_bool).unwrap_or(false),
-                    dual_bottom_open: t
-                        .get("dualBottomOpen")
-                        .and_then(Json::as_bool)
-                        .unwrap_or_else(|| t.get("dual").and_then(Json::as_bool) == Some(true)),
-                    dual_right_open: t
-                        .get("dualRightOpen")
-                        .and_then(Json::as_bool)
-                        .unwrap_or_else(|| t.get("dual").and_then(Json::as_bool) == Some(true)),
-                    dual_first_right: t
-                        .get("dualFirstRight")
+                    other_open,
+                    other_maximized: t
+                        .get("otherMaximized")
                         .and_then(Json::as_bool)
                         .unwrap_or(false),
+                    right,
                     groups,
                 })
             });
@@ -516,6 +550,8 @@ impl State {
                 run: s.get("run").and_then(Json::as_str).map(str::to_owned),
                 folders,
                 readonly,
+                languages: read_chosen(s, "languages"),
+                encodings: read_chosen(s, "encodings"),
                 readonly_all: s.get("readOnlyAll").and_then(Json::as_bool) == Some(true),
                 name: s.get("name").and_then(Json::as_str).map(str::to_owned),
                 project: s.get("project").and_then(Json::as_str).map(PathBuf::from),
@@ -632,6 +668,22 @@ impl State {
         };
         // 旧文件和手工修改过的文件里，颜色可能缺失、重复或越界；读入后统一理顺。
         state.assign_badges();
+        state.lsp_approved = root
+            .get("lspApproved")
+            .and_then(Json::as_array)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(Json::as_str)
+            .map(str::to_owned)
+            .collect();
+        state.lsp_ignored = root
+            .get("lspIgnored")
+            .and_then(Json::as_array)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(Json::as_str)
+            .map(PathBuf::from)
+            .collect();
         for s in root
             .get("sessions")
             .and_then(Json::as_array)
@@ -662,6 +714,7 @@ impl State {
             .to_owned();
         state.commit_all_repositories = root.get("commitAllRepositories").and_then(Json::as_bool);
         state.log_branches = root.get("logBranches").and_then(Json::as_bool);
+        state.log_details = root.get("logDetails").and_then(Json::as_bool);
         state.log_files_tree = root.get("logFilesTree").and_then(Json::as_bool);
         state.diff_files_tree = root.get("diffFilesTree").and_then(Json::as_bool);
         state.search_tree = (root.get("searchTree").and_then(Json::as_bool)).unwrap_or(false);
@@ -791,6 +844,24 @@ impl State {
             Json::Array(self.recent.iter().map(path).collect()),
         )];
 
+        if !self.lsp_approved.is_empty() {
+            fields.push((
+                "lspApproved",
+                Json::Array(
+                    self.lsp_approved
+                        .iter()
+                        .cloned()
+                        .map(Json::String)
+                        .collect(),
+                ),
+            ));
+        }
+        if !self.lsp_ignored.is_empty() {
+            fields.push((
+                "lspIgnored",
+                Json::Array(self.lsp_ignored.iter().map(path).collect()),
+            ));
+        }
         if !self.recent_files.is_empty() {
             let files = self.recent_files.iter().map(path).collect();
             fields.push(("recentFiles", Json::Array(files)));
@@ -825,6 +896,9 @@ impl State {
         }
         if let Some(shown) = self.log_branches {
             fields.push(("logBranches", Json::Bool(shown)));
+        }
+        if let Some(shown) = self.log_details {
+            fields.push(("logDetails", Json::Bool(shown)));
         }
         if let Some(tree) = self.log_files_tree {
             fields.push(("logFilesTree", Json::Bool(tree)));
@@ -898,113 +972,7 @@ impl State {
         });
         fields.push(("badges", Json::object(badges)));
 
-        let tab = |tab: &Tab| match tab {
-            Tab::File(file) => path(file),
-            Tab::Untitled(name) => Json::object(vec![("untitled", Json::String(name.clone()))]),
-        };
-        let sessions = self.sessions.iter().map(|session| {
-            let mut items = vec![
-                ("folder", path(&session.folder)),
-                ("files", Json::Array(session.tabs.iter().map(tab).collect())),
-            ];
-            if let Some(active) = session.active {
-                items.push(("active", Json::Number(active as f64)));
-            }
-            if !session.bookmarks.is_empty() {
-                let files = session.bookmarks.iter().map(|(file, lines)| {
-                    let lines = lines.iter().map(|&l| Json::Number(l as f64)).collect();
-                    (file.to_string_lossy().into_owned(), Json::Array(lines))
-                });
-                items.push(("bookmarks", Json::Object(files.collect())));
-            }
-            if !session.folds.is_empty() {
-                let files = session.folds.iter().map(|(file, blocks)| {
-                    let pair = |&(start, end): &(usize, usize)| {
-                        Json::Array(vec![Json::Number(start as f64), Json::Number(end as f64)])
-                    };
-                    let blocks = blocks.iter().map(pair).collect();
-                    (file.to_string_lossy().into_owned(), Json::Array(blocks))
-                });
-                items.push(("folds", Json::Object(files.collect())));
-            }
-            if !session.outline.is_empty() {
-                let files = session.outline.iter().map(|(file, symbols)| {
-                    let symbols = symbols.iter().cloned().map(Json::String).collect();
-                    (file.to_string_lossy().into_owned(), Json::Array(symbols))
-                });
-                items.push(("outline", Json::Object(files.collect())));
-            }
-            if let Some(t) = &session.terminal {
-                let number = |n: f32| Json::Number(f64::from(n));
-                let mut fields = vec![
-                    ("tabs", Json::Array(t.tabs.iter().map(path).collect())),
-                    ("active", Json::Number(t.active as f64)),
-                    ("open", Json::Bool(t.open)),
-                    ("height", number(t.height)),
-                    ("width", number(t.width)),
-                ];
-                // 没有最大化时不写。
-                if t.maximized {
-                    fields.push(("maximized", Json::Bool(true)));
-                }
-                if t.dual {
-                    fields.push(("dual", Json::Bool(true)));
-                    fields.push(("dualBottomOpen", Json::Bool(t.dual_bottom_open)));
-                    fields.push(("dualRightOpen", Json::Bool(t.dual_right_open)));
-                    if t.dual_first_right {
-                        fields.push(("dualFirstRight", Json::Bool(true)));
-                    }
-                }
-                // 都没起名字时不写。
-                if t.names.iter().any(|n| !n.is_empty()) {
-                    let names = t.names.iter().map(|n| Json::String(n.clone()));
-                    fields.push(("names", Json::Array(names.collect())));
-                }
-                // 都是默认 shell 时不写。
-                if t.shells.iter().any(|s| !s.is_empty()) {
-                    let shells = t.shells.iter().map(|s| Json::String(s.clone()));
-                    fields.push(("shells", Json::Array(shells.collect())));
-                }
-                if let Some(groups) = terminal_groups_json(&t.groups) {
-                    fields.push(("groups", groups));
-                }
-                items.push(("terminal", Json::object(fields)));
-            }
-            if let Some(run) = &session.run {
-                items.push(("run", Json::String(run.clone())));
-            }
-            if !session.folders.is_empty() {
-                let folders = session.folders.iter().map(&path);
-                items.push(("folders", Json::Array(folders.collect())));
-            }
-            if session.readonly_all {
-                items.push(("readOnlyAll", Json::Bool(true)));
-            }
-            if !session.readonly.is_empty() {
-                let files = session.readonly.iter().map(&path);
-                items.push(("readOnly", Json::Array(files.collect())));
-            }
-            if let Some(name) = &session.name {
-                items.push(("name", Json::String(name.clone())));
-            }
-            if let Some(project) = &session.project {
-                items.push(("project", path(project)));
-            }
-            // 展开是默认状态，不写。
-            if session.sidebar_hidden {
-                items.push(("sidebarHidden", Json::Bool(true)));
-            }
-            if let Some(frame) = &session.window {
-                items.push(("window", window_json(frame)));
-            }
-            if let Some(panes) = &session.panes {
-                items.push(("panes", panes_json(panes)));
-            }
-            if let Some(repositories) = repositories_json(&session.repositories) {
-                items.push(("repositories", repositories));
-            }
-            Json::object(items)
-        });
+        let sessions = self.sessions.iter().map(session::session_json);
         fields.push(("sessions", Json::Array(sessions.collect())));
 
         if !self.remote_keys.is_empty() {
@@ -1230,7 +1198,8 @@ impl State {
         }
     }
 
-    /// 返回目录的徽章颜色；不在最近列表的前几项时按名字计算。
+    /// 返回目录 `folder` 的徽章颜色（值在 `0..BADGE_COLORS` 之内）；不在最近列表的前
+    /// [`BADGE_COLORS`] 个中时按名字计算一个。
     pub fn badge_color(&self, folder: &Path) -> usize {
         self.badges
             .iter()
@@ -1388,6 +1357,8 @@ pub struct SessionPanes {
     pub panes: Vec<SessionPane>,
     /// 前台的窗格（`panes` 中的序号）。
     pub focused: usize,
+    /// 是否展开前台窗格（其余窗格压到最小）。
+    pub expanded: bool,
 }
 
 /// 窗格排列的节点。
@@ -1442,10 +1413,13 @@ fn read_panes(value: &Json) -> Option<SessionPanes> {
         .collect::<Option<Vec<_>>>()?;
     let tree = read_node(object.get("tree")?, 0)?;
     let focused = object.get("focused").and_then(index).unwrap_or(0);
+    // 较早的 `state.json` 没有这一项，按没有展开读。
+    let expanded = object.get("expanded").and_then(Json::as_bool) == Some(true);
     Some(SessionPanes {
         tree,
         panes,
         focused,
+        expanded,
     })
 }
 
@@ -1478,11 +1452,16 @@ fn panes_json(panes: &SessionPanes) -> Json {
         }
         Json::object(items)
     };
-    Json::object(vec![
+    let mut items = vec![
         ("tree", node_json(&panes.tree)),
         ("panes", Json::Array(panes.panes.iter().map(pane).collect())),
         ("focused", Json::Number(panes.focused as f64)),
-    ])
+    ];
+    // 只在展开时写出，没有展开的现场与原来的写法相同。
+    if panes.expanded {
+        items.push(("expanded", Json::Bool(true)));
+    }
+    Json::object(items)
 }
 
 fn node_json(node: &PaneNode) -> Json {
@@ -1554,11 +1533,14 @@ fn window_frame(json: &std::collections::BTreeMap<String, Json>) -> Option<Windo
     })
 }
 
+mod chosen;
 mod places;
 mod rename;
 mod repositories;
+mod session;
 mod terminal;
 pub mod writer;
+use chosen::read_chosen;
 pub use places::{FilePlace, MAX_PLACES};
 use places::{read_file_places, read_views, write_file_places};
 pub use repositories::SessionRepositories;

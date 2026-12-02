@@ -674,12 +674,12 @@ fn large_files_edit_save_and_undo() {
     let mut search = crate::Search::default();
     search.query = "STATUS".into();
     // 查找按 8 ms 的时间片分段进行，机器繁忙（例如并行运行测试）时一次调用可能无法完成搜索；
-    // 反复调用直到搜索完成或结果达到上限，使断言不依赖机器当时的负载。
+    // 反复调用直到搜索完成，使断言不依赖机器当时的负载。
     search.update(&doc);
     while !search.is_complete() {
         search.update(&doc);
     }
-    assert!(search.is_truncated());
+    assert!(search.exceeds_match_limit());
     let (start, end) = search.matches()[1];
     assert_eq!(doc.text().pos_to_line_col(start), (1, 3));
     assert_eq!(doc.text_range(start, end).unwrap(), "status");
@@ -1268,10 +1268,7 @@ fn far_lines_get_an_approximate_highlight_state_before_the_exact_one() {
     let line = 20_005;
     assert_eq!(doc.highlight_state(line, 10), None);
     let approx = doc.approx_highlight_state(line);
-    assert!(
-        matches!(approx, LineState::BlockComment { .. }),
-        "{approx:?}"
-    );
+    assert!(approx.is_quoted(), "{approx:?}");
     // 精确的状态推算完成后与近似状态一致。
     assert_eq!(doc.highlight_state(line, usize::MAX), Some(approx));
 }
@@ -1293,4 +1290,93 @@ fn only_local_files_over_the_limit_open_as_large() {
     assert!(!opens_as_large(&small));
     assert!(!opens_as_large(&dir.join("missing")));
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// 在 `start` 处用 `inserted` 替换 `removed`，并将光标放到插入内容之后。
+fn edit(doc: &mut Document, start: usize, removed: &str, inserted: &str) {
+    use winc_core::edit::Change;
+
+    let before = Selection::point(start);
+    let after = Selection::point(start + inserted.chars().count());
+    let change = Change {
+        start,
+        removed: removed.to_owned(),
+        inserted: inserted.to_owned(),
+    };
+    doc.apply(Transaction::new(
+        vec![change],
+        before,
+        after,
+        EditKind::Typing,
+    ));
+}
+
+/// 括号对解析随编辑更新，未改动的内容沿用上次的结果。
+#[test]
+fn bracket_guides_follow_edits_and_reuse_the_suffix() {
+    let mut doc = Document::from_text(DocumentId(1), "fn a() {\n}\n");
+    doc.update_brackets(4);
+    let guides = doc.brackets().unwrap().pairs_in(0..2);
+    assert_eq!(guides.len(), 1);
+    assert_eq!((guides[0].open.line, guides[0].close.line), (0, 1));
+
+    edit(&mut doc, 9, "", "    x();\n");
+    doc.update_brackets(4);
+    let guides = doc.brackets().unwrap().pairs_in(0..3);
+    assert_eq!(guides.len(), 1);
+    assert_eq!((guides[0].open.line, guides[0].close.line), (0, 2));
+    assert_eq!(guides[0].cells, 0, "闭括号所在行的缩进为 0");
+
+    // 与从头解析的结果一致。
+    let text = doc.text().substring(0, doc.text().end_pos());
+    let mut fresh = Document::from_text(DocumentId(2), &text);
+    fresh.update_brackets(4);
+    assert_eq!(
+        doc.brackets().unwrap().parsed(),
+        fresh.brackets().unwrap().parsed()
+    );
+}
+
+/// 关闭引导线后不保留解析结果。
+#[test]
+fn clearing_brackets_drops_the_parse() {
+    let mut doc = Document::from_text(DocumentId(1), "{\n}\n");
+    doc.update_brackets(4);
+    assert!(doc.brackets().is_some());
+    doc.clear_brackets();
+    assert!(doc.brackets().is_none());
+}
+
+#[test]
+fn an_empty_draft_is_clean_again_after_deleting_its_text() {
+    let mut doc = Document::empty(DocumentId(1));
+    doc.execute(Command::Insert("草稿".into()), 10, 4);
+    assert!(doc.is_dirty());
+    doc.execute(Command::SelectAll, 10, 4);
+    doc.execute(Command::Backspace { word: false }, 10, 4);
+    assert!(!doc.is_dirty());
+    doc.execute(Command::Undo, 10, 4);
+    assert!(doc.is_dirty());
+    doc.execute(Command::Redo, 10, 4);
+    assert!(!doc.is_dirty());
+}
+
+#[test]
+fn restoring_an_untitled_backup_keeps_an_empty_baseline() {
+    let mut doc = Document::empty(DocumentId(1));
+    assert_eq!(
+        doc.restore_unsaved("草稿", None, Selection::default(), false),
+        Some(false)
+    );
+    assert!(doc.is_dirty());
+    doc.execute(Command::SelectAll, 10, 4);
+    doc.execute(Command::Backspace { word: false }, 10, 4);
+    assert!(!doc.is_dirty());
+
+    let mut output = Document::output(DocumentId(2), "输出", "");
+    output.append_output("草稿");
+    output.make_untitled();
+    output.execute(Command::SelectAll, 10, 4);
+    output.execute(Command::Backspace { word: false }, 10, 4);
+    assert!(output.is_dirty());
 }

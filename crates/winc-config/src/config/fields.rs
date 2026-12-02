@@ -31,6 +31,26 @@ macro_rules! bool_field {
     };
 }
 
+/// 自动配对开关的读写规则，按字符组分别保存。
+macro_rules! auto_pair_field {
+    ($group:ident) => {
+        Field {
+            key: AutoPair::$group.keys().0,
+            read: |config, value, name, problems| {
+                config
+                    .auto_pairs
+                    .set(AutoPair::$group, read_bool(value, name, problems));
+            },
+            write: |config| {
+                config
+                    .auto_pairs
+                    .configured(AutoPair::$group)
+                    .map(Json::Bool)
+            },
+        }
+    };
+}
+
 /// 字符串设置的 [`Field`]：键名和 [`Config`] 中对应的字段，读入规则见 [`read_string`]。
 macro_rules! string_field {
     ($key:literal, $field:ident) => {
@@ -60,6 +80,34 @@ macro_rules! weight_field {
     };
 }
 
+/// 光标形状设置的读写规则，各节分别指定对应的字段。
+macro_rules! cursor_style_field {
+    ($field:ident) => {
+        Field {
+            key: "cursorStyle",
+            read: |config, value, name, problems| {
+                config.$field = match value.as_str() {
+                    Some("line") => Some(CursorStyle::Line),
+                    Some("block") => Some(CursorStyle::Block),
+                    Some("underline") => Some(CursorStyle::Underline),
+                    _ => {
+                        problems.push(t!("config-cursor-style-invalid", name = name));
+                        None
+                    }
+                }
+            },
+            write: |config| {
+                let value = match config.$field? {
+                    CursorStyle::Line => "line",
+                    CursorStyle::Block => "block",
+                    CursorStyle::Underline => "underline",
+                };
+                Some(Json::String(value.to_owned()))
+            },
+        }
+    };
+}
+
 /// 配置文件中的各节（顶层值为对象的键）和其中的设置，按写出的顺序排列。
 pub(super) const SECTIONS: &[(&str, &[Field])] = &[
     ("editor", EDITOR),
@@ -76,6 +124,7 @@ pub(super) const SECTIONS: &[(&str, &[Field])] = &[
     ("remote", REMOTE),
     ("keyboard", KEYBOARD),
     ("format", FORMAT),
+    ("lsp", LSP),
 ];
 
 /// 顶层的单值设置，写在各节之后。
@@ -128,8 +177,18 @@ const EDITOR: &[Field] = &[
         },
         write: |config| config.editor_size.map(number),
     },
+    Field {
+        key: "lineHeight",
+        read: |config, value, name, problems| {
+            let label = t!("config-label-line-height");
+            config.editor_line_height =
+                read_number(value, name, Config::LINE_HEIGHT_RANGE, label, problems)
+        },
+        write: |config| config.editor_line_height.map(number),
+    },
     weight_field!(editor_font_weight),
     bool_field!("fontLigatures", editor_font_ligatures),
+    bool_field!("italicComments", editor_italic_comments),
     Field {
         key: "rulers",
         read: |config, value, name, problems| {
@@ -206,6 +265,17 @@ const EDITOR: &[Field] = &[
     bool_field!("restoreFolder", restore_folder),
     bool_field!("newFileOnStartup", new_file_on_startup),
     string_field!("defaultLanguage", default_language),
+    Field {
+        key: "extensionLanguages",
+        read: |config, value, name, problems| {
+            read_extension_languages(value, name, &mut config.extension_languages, problems)
+        },
+        write: |config| {
+            let pairs = (config.extension_languages.iter())
+                .map(|(extension, id)| (extension.as_str(), Json::String(id.clone())));
+            (!config.extension_languages.is_empty()).then(|| Json::object(pairs))
+        },
+    },
     bool_field!("detectLanguageOnPaste", detect_language_on_paste),
     bool_field!("openFolderInNewWindow", open_folder_in_new_window),
     Field {
@@ -252,11 +322,34 @@ const EDITOR: &[Field] = &[
     },
     bool_field!("stickyScroll", sticky_scroll),
     bool_field!("dragAndDrop", drag_and_drop),
+    auto_pair_field!(Brackets),
+    auto_pair_field!(Quotes),
+    auto_pair_field!(Cjk),
     bool_field!("wordWrap", word_wrap),
     bool_field!("alignColumns", align_columns),
     bool_field!("wholeLines", whole_lines),
     bool_field!("minimap", minimap),
+    bool_field!("markUnsavedChanges", mark_unsaved_changes),
     bool_field!("renderLineEndings", render_line_endings),
+    Field {
+        key: "bracketPairGuides",
+        read: |config, value, name, problems| {
+            config.bracket_pair_guides = read_bracket_guides(value, name, problems);
+        },
+        write: |config| config.bracket_pair_guides.map(bracket_guides_json),
+    },
+    Field {
+        key: "bracketPairGuidesHorizontal",
+        read: |config, value, name, problems| {
+            config.bracket_pair_guides_horizontal = read_bracket_guides(value, name, problems);
+        },
+        write: |config| {
+            config
+                .bracket_pair_guides_horizontal
+                .map(bracket_guides_json)
+        },
+    },
+    bool_field!("highlightActiveBracketPair", highlight_active_bracket_pair),
     bool_field!("smoothScrolling", smooth_scrolling),
     Field {
         key: "smoothCaretMovement",
@@ -279,6 +372,7 @@ const EDITOR: &[Field] = &[
             config.render_whitespace = match value.as_str() {
                 Some("none") => Some(RenderWhitespace::None),
                 Some("selection") => Some(RenderWhitespace::Selection),
+                Some("leading") => Some(RenderWhitespace::Leading),
                 Some("trailing") => Some(RenderWhitespace::Trailing),
                 Some("all") => Some(RenderWhitespace::All),
                 _ => {
@@ -291,39 +385,21 @@ const EDITOR: &[Field] = &[
             let value = match config.render_whitespace? {
                 RenderWhitespace::None => "none",
                 RenderWhitespace::Selection => "selection",
+                RenderWhitespace::Leading => "leading",
                 RenderWhitespace::Trailing => "trailing",
                 RenderWhitespace::All => "all",
             };
             Some(Json::String(value.to_owned()))
         },
     },
-    Field {
-        key: "cursorStyle",
-        read: |config, value, name, problems| {
-            config.cursor_style = match value.as_str() {
-                Some("line") => Some(CursorStyle::Line),
-                Some("block") => Some(CursorStyle::Block),
-                Some("underline") => Some(CursorStyle::Underline),
-                _ => {
-                    problems.push(t!("config-cursor-style-invalid", name = name));
-                    None
-                }
-            }
-        },
-        write: |config| {
-            let value = match config.cursor_style? {
-                CursorStyle::Line => "line",
-                CursorStyle::Block => "block",
-                CursorStyle::Underline => "underline",
-            };
-            Some(Json::String(value.to_owned()))
-        },
-    },
+    cursor_style_field!(cursor_style),
+    bool_field!("cursorBlinking", cursor_blinking),
     bool_field!("diffInline", diff_inline),
     bool_field!("diffCollapseUnchanged", diff_collapse_unchanged),
     bool_field!("lineNumbers", line_numbers),
     bool_field!("statusBar", status_bar),
     bool_field!("fullTabNames", full_tab_names),
+    bool_field!("closeTabOnDoubleClick", close_tab_on_double_click),
     bool_field!("restoreWindow", restore_window),
 ];
 
@@ -410,6 +486,18 @@ const TREE: &[Field] = &[
 
 /// `markdown` 一节。
 const MARKDOWN: &[Field] = &[
+    Field {
+        key: "splitPreviewPosition",
+        read: |config, value, name, problems| match value.as_str() {
+            Some("right") => config.split_preview_left = Some(false),
+            Some("left") => config.split_preview_left = Some(true),
+            _ => problems.push(t!("config-split-preview-position-invalid", name = name)),
+        },
+        write: |config| {
+            let left = config.split_preview_left?;
+            Some(Json::String(if left { "left" } else { "right" }.into()))
+        },
+    },
     bool_field!("remoteImages", markdown_remote_images),
     string_field!("font", markdown_font),
     Field {
@@ -422,6 +510,7 @@ const MARKDOWN: &[Field] = &[
         write: |config| config.markdown_size.map(number),
     },
     bool_field!("lineNumbers", markdown_line_numbers),
+    bool_field!("drag", markdown_drag),
     bool_field!("shortcuts", markdown_shortcuts),
     bool_field!("focusMode", markdown_focus),
     bool_field!("typewriterMode", markdown_typewriter),
@@ -673,6 +762,8 @@ const TERMINAL: &[Field] = &[
         write: |config| config.terminal_size.map(number),
     },
     weight_field!(terminal_font_weight),
+    cursor_style_field!(terminal_cursor_style),
+    bool_field!("cursorBlinking", terminal_cursor_blinking),
     string_field!("shell", terminal_shell),
     bool_field!("shellIntegration", terminal_shell_integration),
     bool_field!("confirmClose", terminal_confirm_close),
@@ -760,8 +851,10 @@ const GIT: &[Field] = &[
     bool_field!("enabled", git_enabled),
     bool_field!("confirmPush", git_confirm_push),
     bool_field!("rememberCredentials", git_remember_credentials),
+    bool_field!("trustAllRepositories", git_trust_all_repositories),
     bool_field!("inlineBlame", git_inline_blame),
     bool_field!("commitHistory", git_commit_history),
+    bool_field!("lineCounts", git_line_counts),
     bool_field!("autoFetch", git_auto_fetch),
     bool_field!("stagingArea", git_staging_area),
     bool_field!("combinedDiff", git_combined_diff),
@@ -945,6 +1038,7 @@ pub(super) fn is_moved(name: &str, key: &str) -> bool {
 /// `remote` 一节。
 const REMOTE: &[Field] = &[
     bool_field!("enabled", remote_enabled),
+    bool_field!("rememberPasswords", remote_remember_passwords),
     Field {
         key: "localFolders",
         read: |config, value, name, problems| {
@@ -1107,6 +1201,19 @@ pub(super) const FORMAT: &[Field] = &[
     },
 ];
 
+/// 语言服务器的用户配置，命令按语言标识保存。
+const LSP: &[Field] = &[
+    bool_field!("enabled", lsp_enabled),
+    bool_field!("autoStart", lsp_auto_start),
+    Field {
+        key: "commands",
+        read: |config, value, name, problems| {
+            read_commands(value, name, &mut config.lsp_commands, problems)
+        },
+        write: |config| commands_json(&config.lsp_commands),
+    },
+];
+
 /// 在 `fields` 中找键名为 `key` 的一项。
 pub(super) fn find<'a>(fields: &'a [Field], key: &str) -> Option<&'a Field> {
     fields.iter().find(|field| field.key == key)
@@ -1182,6 +1289,41 @@ fn read_commands(
                 name = name,
                 language = language
             ));
+        }
+    }
+}
+
+/// 把「扩展名 → 语言」的对象（`editor.extensionLanguages`）读入 `out`，无法理解的地方记入
+/// `problems`，文案中用 `name` 指代这一项。
+///
+/// 扩展名去掉开头的点并转成小写；带其他点或路径分隔符的不是扩展名。语言写 id 或名字都可以，
+/// 存成 id。
+fn read_extension_languages(
+    value: &Json,
+    name: &str,
+    out: &mut BTreeMap<String, String>,
+    problems: &mut Vec<String>,
+) {
+    let Some(pairs) = value.as_object() else {
+        problems.push(t!("config-not-object", name = name));
+        return;
+    };
+    for (key, language) in pairs {
+        let extension = key.trim().trim_start_matches('.').to_ascii_lowercase();
+        if extension.is_empty() || extension.contains(['.', '/', '\\']) {
+            problems.push(t!(
+                "config-invalid-extension",
+                name = name,
+                extension = key.as_str()
+            ));
+            continue;
+        }
+        let Some(language) = language.as_str() else {
+            problems.push(t!("config-not-string", name = format!("{name}.{key}")));
+            continue;
+        };
+        if let Some(id) = language_id(language, name, problems) {
+            out.insert(extension, id);
         }
     }
 }
@@ -1266,4 +1408,30 @@ fn read_number(
     }
 
     Some(number as f32)
+}
+
+/// 读取三态的括号对引导线设置：`false`、`true` 或 `"active"`。
+fn read_bracket_guides(
+    value: &Json,
+    name: &str,
+    problems: &mut Vec<String>,
+) -> Option<BracketGuides> {
+    match value {
+        Json::Bool(false) => Some(BracketGuides::Off),
+        Json::Bool(true) => Some(BracketGuides::All),
+        Json::String(text) if text == "active" => Some(BracketGuides::Active),
+        _ => {
+            problems.push(t!("config-bracket-guides-invalid", name = name));
+            None
+        }
+    }
+}
+
+/// 把三态的括号对引导线设置写回配置。
+fn bracket_guides_json(guides: BracketGuides) -> Json {
+    match guides {
+        BracketGuides::Off => Json::Bool(false),
+        BracketGuides::Active => Json::String("active".to_owned()),
+        BracketGuides::All => Json::Bool(true),
+    }
 }

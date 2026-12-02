@@ -48,6 +48,7 @@ impl App {
             MenuTarget::Tree(path) => self.run_tree_command(command, path),
             MenuTarget::Tab(id) => self.run_tab_command(command, id),
             MenuTarget::CommitFile(path) => self.run_commit_file_command(command, path),
+            MenuTarget::Repository(root) => self.run_repository_command(command, &root),
             // 提交上的分支子菜单：分支按弹出菜单时的列表解释。
             MenuTarget::LogCommit(_) | MenuTarget::HistoryCommit(_)
                 if let MenuCommand::GitBranch(op, i) = command =>
@@ -120,7 +121,22 @@ impl App {
                 }
             }
             MenuTarget::Editor(id) => self.run_editor_command(command, id),
-            MenuTarget::Markdown => match command {
+            MenuTarget::Picture => {
+                if command == MenuCommand::CopyImage {
+                    self.copy_shown_picture();
+                }
+            }
+            MenuTarget::Markdown(link) => match command {
+                MenuCommand::CopyLinkText => {
+                    if let Some(link) = link {
+                        self.set_clipboard(link.text.to_string(), false);
+                    }
+                }
+                MenuCommand::CopyLinkUrl => {
+                    if let Some(url) = link.and_then(|link| link.url) {
+                        self.set_clipboard(url, false);
+                    }
+                }
                 MenuCommand::Cut => self.copy(true),
                 MenuCommand::Copy => self.copy(false),
                 MenuCommand::Paste => self.paste(),
@@ -147,6 +163,11 @@ impl App {
                         self.open_path(&path);
                     }
                 }
+                MenuCommand::CopyImage => {
+                    if let Some(path) = self.preview.markdown.menu_picture.take() {
+                        self.copy_image_file(path);
+                    }
+                }
                 _ => {}
             },
             MenuTarget::Terminal(id, block) => {
@@ -167,6 +188,10 @@ impl App {
                     MenuCommand::MoveTerminalRight | MenuCommand::MoveTerminalDown => {
                         self.activate_terminal_tab(index);
                         self.move_terminal_to_new_group();
+                    }
+                    MenuCommand::MoveTerminalToDock(_) => {
+                        self.activate_terminal_tab(index);
+                        self.move_terminal_to_other_dock();
                     }
                     MenuCommand::MoveTerminalToEditor => self.move_terminal_to_editor(),
                     MenuCommand::CloseTerminal => self.close_terminal_tab(index),
@@ -236,7 +261,7 @@ impl App {
             }
             MenuTarget::NamedTheme(_) => {
                 if let MenuCommand::NamedTheme(dark, i) = command
-                    && i < crate::theme::themes(dark).len()
+                    && i < self.themes.list(dark).len()
                 {
                     self.set_named_theme(dark, i);
                 }
@@ -246,6 +271,14 @@ impl App {
                     && let Some(&choice) = winc_i18n::LocaleChoice::ALL.get(i)
                 {
                     self.set_locale_choice(choice);
+                }
+            }
+            MenuTarget::BracketGuides(setting) => {
+                if let MenuCommand::BracketGuides(target, i) = command
+                    && target == setting
+                    && let Some(&choice) = winc_config::BracketGuides::ALL.get(i)
+                {
+                    self.set_bracket_guides(setting, choice);
                 }
             }
             MenuTarget::Whitespace => {
@@ -278,11 +311,15 @@ impl App {
                     self.set_auto_save(choice);
                 }
             }
-            MenuTarget::CursorStyle => {
+            MenuTarget::CursorStyle(setting) => {
                 if let MenuCommand::CursorStyle(i) = command
                     && let Some(&choice) = winc_config::CursorStyle::ALL.get(i)
                 {
-                    self.config.cursor_style = Some(choice);
+                    if setting == Setting::TerminalCursorStyle {
+                        self.config.terminal_cursor_style = Some(choice);
+                    } else {
+                        self.config.cursor_style = Some(choice);
+                    }
                     self.save_config();
                     self.request_redraw();
                 }
@@ -355,6 +392,11 @@ impl App {
                 self.save_config();
                 self.request_redraw();
             }
+            MenuTarget::SplitPreviewPosition => {
+                if let MenuCommand::SplitPreviewPosition(left) = command {
+                    self.set_split_preview_position(left);
+                }
+            }
             MenuTarget::TextWidth => {
                 if let MenuCommand::TextWidth(i) = command
                     && let Some(&width) = winc_config::TextWidth::ALL.get(i)
@@ -381,11 +423,11 @@ impl App {
                     self.set_zoom(zoom);
                 }
             }
-            MenuTarget::TerminalPosition => match command {
-                MenuCommand::TerminalPosition(right) => self.set_terminal_position(right),
-                MenuCommand::TerminalPositionBoth => self.set_terminal_dual(),
-                _ => {}
-            },
+            MenuTarget::TerminalPosition => {
+                if let MenuCommand::TerminalPosition(right) = command {
+                    self.set_terminal_position(right);
+                }
+            }
             MenuTarget::TerminalTabPosition => {
                 if let MenuCommand::TerminalTabPosition(right) = command {
                     self.set_terminal_tab_position(right);
@@ -410,12 +452,12 @@ impl App {
             MenuTarget::Font(setting) => match command {
                 MenuCommand::FontDefault => self.settings_choose_font(setting, None),
                 MenuCommand::Font(i) => {
-                    if let Some(family) = winc_render::installed_fonts().get(i) {
+                    if let Some(family) = cpui_render::installed_fonts().get(i) {
                         self.settings_choose_primary_font(setting, &family.name);
                     }
                 }
                 MenuCommand::FallbackFont(i) => {
-                    if let Some(family) = winc_render::installed_fonts().get(i) {
+                    if let Some(family) = cpui_render::installed_fonts().get(i) {
                         self.settings_toggle_fallback_font(setting, &family.name);
                     }
                 }
@@ -424,10 +466,28 @@ impl App {
             MenuTarget::Tool(task, id) => {
                 self.settings_choose_tool(tool_setting(task, id), command)
             }
+            MenuTarget::LspServer(id) => self.settings_choose_lsp(id, command),
+            MenuTarget::AddLspLanguage => {
+                if let MenuCommand::Language(i) = command
+                    && let Some(&language) = winc_syntax::languages().get(i)
+                {
+                    self.settings_add_lsp_language(language);
+                }
+            }
             MenuTarget::Keymap => match command {
                 MenuCommand::KeymapPreset(preset) => self.set_keymap_preset(preset),
                 MenuCommand::ImportKeymap(i) => self.import_keymap(i),
                 MenuCommand::ResetAllShortcuts => self.reset_all_shortcuts(),
+                _ => {}
+            },
+            MenuTarget::ThemeFile(dark, index) => match command {
+                MenuCommand::EditTheme => self.edit_theme(dark, index),
+                MenuCommand::DeleteTheme => self.ask_delete_theme(dark, index),
+                MenuCommand::Reveal => {
+                    if let Some(path) = self.theme_file(dark, index) {
+                        self.reveal_in_file_manager(&path);
+                    }
+                }
                 _ => {}
             },
             MenuTarget::Shortcut(action) => match command {
@@ -494,6 +554,19 @@ impl App {
             MenuTarget::TabList => {
                 if let MenuCommand::ShowTab(i) = command {
                     self.activate_tab(i);
+                }
+            }
+            MenuTarget::Lsp(id) => {
+                self.run_lsp_command(command, id);
+            }
+            MenuTarget::LspActions => {
+                if let MenuCommand::LspApplyAction(index) = command {
+                    self.accept_lsp_action(index);
+                }
+            }
+            MenuTarget::LspProblems => {
+                if let MenuCommand::LspProblem(i) = command {
+                    self.show_lsp_problem(i);
                 }
             }
             MenuTarget::LatexProblems => match command {
@@ -566,7 +639,8 @@ impl App {
                 MenuCommand::Download => self.pick(Pick::Download(self.tree_targets())),
                 MenuCommand::CopyPath => self.copy_paths(&selection, false),
                 MenuCommand::CopyRelativePath => self.copy_paths(&selection, true),
-                MenuCommand::CopyAsPrompt => self.copy_as_prompt(self.tree_selected_files()),
+                MenuCommand::CopyFileName => self.copy_file_names(&selection),
+                MenuCommand::CopyAsPrompt => self.copy_as_prompt(selection),
                 _ => {}
             }
             return;
@@ -578,6 +652,12 @@ impl App {
                     self.git_file_history(path);
                 }
             }
+            MenuCommand::GitIgnore(file, kind) => self.git_ignore(&target, file, kind),
+            MenuCommand::CompareWithBranch => {
+                if let Some(path) = path {
+                    self.open_compare_branch_picker(path);
+                }
+            }
             MenuCommand::CommitCheck(on) => self.stage_paths(&[target], on),
             MenuCommand::GitRollbackFile => self.confirm_commit_rollback(vec![target]),
             MenuCommand::NewFile | MenuCommand::NewFolder => {
@@ -586,17 +666,25 @@ impl App {
             }
             MenuCommand::AddFolder => self.ask_add_folder(),
             MenuCommand::RemoveFolder => self.remove_folder(&target),
+            MenuCommand::OpenWithDefaultApp => self.open_with_default_app(&target),
             MenuCommand::Reveal => self.reveal_in_file_manager(&target),
+            MenuCommand::OpenInNewWindow => {
+                if let Some(path) = path {
+                    self.open_tree_entry_in_new_window(&path);
+                }
+            }
             MenuCommand::OpenInTerminal => self.open_in_terminal(Some(&target)),
             MenuCommand::RunScript => self.run_script(&target),
             MenuCommand::FindInFolder => self.find_in_folder(&target),
             MenuCommand::CopyPath => self.copy_path(&target, false),
             MenuCommand::CopyRelativePath => self.copy_path(&target, true),
+            MenuCommand::CopyFileName => self.copy_file_names(&[target]),
             MenuCommand::CopyAsPrompt if path.is_some() => self.copy_as_prompt(vec![target]),
             MenuCommand::Rename => self.start_rename(&target),
             MenuCommand::Delete => self.ask_delete(&target),
             MenuCommand::Cut => self.cut_entries(std::slice::from_ref(&target)),
             MenuCommand::Copy => self.copy_entry(&target),
+            MenuCommand::CopyImage => self.copy_image_file(target),
             // 右键时已选中了那一行（空白处则取消选中），粘贴到的目录由选中的行决定。
             MenuCommand::Paste => self.paste_into_tree(),
             MenuCommand::Download => self.pick(Pick::Download(vec![target])),
@@ -638,12 +726,12 @@ impl App {
             MenuCommand::TerminalClear => self.clear_terminal(),
             MenuCommand::TerminalMaximize => self.toggle_terminal_maximized(),
             MenuCommand::TerminalDock => self.toggle_terminal_position(),
-            MenuCommand::TerminalPositionBoth => self.set_terminal_dual(),
             MenuCommand::NewTerminal => self.new_terminal_tab(),
             MenuCommand::SplitTerminal => self.split_terminal(),
             MenuCommand::MoveTerminalRight | MenuCommand::MoveTerminalDown => {
                 self.move_terminal_to_new_group();
             }
+            MenuCommand::MoveTerminalToDock(_) => self.move_terminal_to_other_dock(),
             MenuCommand::MoveTerminalToEditor => self.move_terminal_to_editor(),
             MenuCommand::MoveTerminalToPanel => self.move_terminal_to_panel(),
             MenuCommand::CloseTerminal => self.close_terminal_pane(),
@@ -652,6 +740,9 @@ impl App {
     }
 
     fn run_editor_command(&mut self, command: MenuCommand, id: DocumentId) {
+        if self.run_lsp_command(command, id) {
+            return;
+        }
         if self.editor.active().map(|d| d.id) != Some(id) {
             return;
         }
@@ -674,13 +765,27 @@ impl App {
                 self.compare_with_clipboard()
             }
             MenuCommand::CompareWithSaved => self.compare_with_saved(),
+            MenuCommand::CompareWithBranch => self.git_compare_active_with_branch(),
             MenuCommand::GoToDefinition => self.go_to_definition(),
             MenuCommand::OpenLink => self.open_caret_link(),
             MenuCommand::FindReferences => self.find_references(),
+            MenuCommand::LspCodeActions => self.show_lsp_actions(),
+            MenuCommand::LspRename => self.show_lsp_rename(),
             MenuCommand::AddBookmark => self.set_bookmark(true),
             MenuCommand::RemoveBookmark => self.set_bookmark(false),
             MenuCommand::ListBookmarks => self.list_bookmarks(),
             MenuCommand::CopyReference => self.copy_reference(false),
+            _ => {}
+        }
+    }
+
+    /// 执行提交视图中仓库标题行的菜单命令，都作用于该仓库的根目录 `root`。
+    fn run_repository_command(&mut self, command: MenuCommand, root: &Path) {
+        match command {
+            MenuCommand::Reveal => self.reveal_in_file_manager(root),
+            MenuCommand::OpenInTerminal => self.open_in_terminal(Some(root)),
+            MenuCommand::CopyPath => self.copy_path(root, false),
+            MenuCommand::CopyRelativePath => self.copy_path(root, true),
             _ => {}
         }
     }
@@ -737,6 +842,11 @@ impl App {
                     self.git_file_history(&path);
                 }
             }
+            MenuCommand::CompareWithBranch => {
+                if let Some(path) = path {
+                    self.open_compare_branch_picker(path);
+                }
+            }
             MenuCommand::CommitCheck(on) => {
                 if let Some(path) = path {
                     self.stage_paths(&[path], on);
@@ -745,6 +855,11 @@ impl App {
             MenuCommand::GitRollbackFile => {
                 if let Some(path) = path {
                     self.confirm_commit_rollback(vec![path]);
+                }
+            }
+            MenuCommand::GitIgnore(file, kind) => {
+                if let Some(path) = path {
+                    self.git_ignore(&path, file, kind);
                 }
             }
             MenuCommand::Close => self.close_tab(index),
@@ -759,6 +874,11 @@ impl App {
                 self.move_to_split(if down { Axis::Column } else { Axis::Row });
             }
             MenuCommand::ReadOnly(on) => self.set_read_only(id, on),
+            MenuCommand::RunScript => {
+                if let Some(path) = path {
+                    self.run_script(&path);
+                }
+            }
             MenuCommand::CloseOthers => {
                 let ids = docs.iter().filter(|d| d.id != id).map(|d| d.id).collect();
                 self.close_tabs(ids);
@@ -786,6 +906,16 @@ impl App {
             MenuCommand::CopyPath | MenuCommand::CopyRelativePath => {
                 if let Some(path) = path {
                     self.copy_path(&path, command == MenuCommand::CopyRelativePath);
+                }
+            }
+            MenuCommand::CopyFileName => {
+                if let Some(path) = path {
+                    self.copy_file_names(&[path]);
+                }
+            }
+            MenuCommand::OpenWithDefaultApp => {
+                if let Some(path) = path {
+                    self.open_with_default_app(&path);
                 }
             }
             MenuCommand::Reveal => {
@@ -833,6 +963,7 @@ impl App {
         let selection = self.editor.workspace.as_ref().map(|w| w.selection());
         let files = self.tree_selected_files();
         for path in &files {
+            self.editor.choose_spelling(path);
             self.open_path(path);
         }
         if files.is_empty() {
@@ -873,16 +1004,30 @@ impl App {
         } else {
             paths.iter().map(|p| path_to_copy(p)).collect()
         };
+        let notice = if relative {
+            t!("menu-copied-relative-path")
+        } else {
+            t!("menu-copied-path")
+        };
+        self.copy_path_lines(lines, notice);
+    }
+
+    /// 复制 `paths` 里各项的文件名或目录名，一行一个。没有名字的项（如根目录）跳过，一个都不剩
+    /// 时不复制。
+    pub(in crate::app) fn copy_file_names(&mut self, paths: &[PathBuf]) {
+        let names = paths.iter().filter_map(|path| winc_editor::file_name(path));
+        let lines = names.map(std::borrow::Cow::into_owned).collect();
+        self.copy_path_lines(lines, t!("menu-copied-file-name"));
+    }
+
+    /// 把 `lines` 按行复制到剪贴板并显示提示 `notice`，`lines` 为空时不复制。
+    fn copy_path_lines(&mut self, lines: Vec<String>, notice: &str) {
         if lines.is_empty() {
             return;
         }
 
         self.set_clipboard(lines.join("\n"), false);
-        self.flash(if relative {
-            t!("menu-copied-relative-path")
-        } else {
-            t!("menu-copied-path")
-        });
+        self.flash(notice);
     }
 
     /// 复制代码引用：路径加行号，如 `src/app.rs:12`；选了几行时是 `src/app.rs:12-18`，选区停在

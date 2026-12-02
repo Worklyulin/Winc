@@ -31,6 +31,7 @@ pub use document::disk::{
 };
 pub use document::encoding::Encoding;
 pub use document::large::LargeText;
+pub use document::lsp::ProblemLines;
 pub use document::progress::ReadProgress;
 pub use document::{
     ByteEdit, COPY_LIMIT, DiskChange, Document, DocumentId, EDIT_LIMIT, LARGE_FILE, OpenError,
@@ -52,9 +53,11 @@ pub use workspace::copying::Copying;
 pub use workspace::picker::{FileIndex, IndexedFile, MAX_RESULTS as PICKER_MAX_RESULTS};
 pub use workspace::project_search::{
     FileResult, LineMatch, MAX_RESULTS, MAX_THREADS as MAX_SEARCH_THREADS, ProjectSearch, Query,
-    ReplacePreview, replace_in_document, replace_in_file,
+    ReplacePreview, Untitled, replace_in_document, replace_in_file, untitled_id, untitled_key,
 };
-pub use workspace::prompt::{MAX_PROMPT_BYTES, MAX_PROMPT_FILES, Prompt, PromptFile, prompt};
+pub use workspace::prompt::{
+    MAX_PROMPT_BYTES, MAX_PROMPT_FILES, Prompt, PromptFile, prompt, prompt_folder_paths,
+};
 pub use workspace::tree::{
     DirEntry, DirFetch, DirFetched, DirListing, DirScan, EXPAND_DIRS, Entry, EntryKind, Expansion,
     FolderLinks, Workspace, copy_entry, create_at, list_dir, move_at, natural_cmp, rename_at,
@@ -221,18 +224,39 @@ impl Editor {
     /// 为 `path` 创建一个尚未读取的标签（[`Document::pending`]），不切换过去，返回标签序号。
     ///
     /// 用于恢复会话：切换到该标签时再读取文件。与已打开文档相同时返回已有标签，比较方法同
-    /// [`Self::open_tab`]。
+    /// [`Self::open_tab`]。`path` 与文档路径的写法不同时记入 [`Document::opened_path`]；
+    /// 以文档路径本身打开已有标签时保留原有记录，见 [`Self::choose_spelling`]。
     pub fn open_pending(&mut self, path: &Path) -> usize {
         let canonical = self.document_path(path);
+        let opened_path = (path != canonical).then(|| path.to_path_buf());
         if let Some(index) = self
             .documents
             .iter()
             .position(|d| d.path.as_deref() == Some(canonical.as_path()))
         {
+            // 文件内的跳转、导航等以文档路径重新打开，不改变用户打开文件时选用的写法。
+            if opened_path.is_some() {
+                self.documents[index].opened_path = opened_path;
+            }
             return self.bring(index);
         }
         let id = self.allocate_id();
-        self.insert_tab(Document::pending(id, canonical))
+        let mut doc = Document::pending(id, canonical);
+        doc.opened_path = opened_path;
+        self.insert_tab(doc)
+    }
+
+    /// 把 `path` 记为对应的已打开文档在文件树中的写法（[`Document::opened_path`]），用于用户在
+    /// 文件树或快速打开中选择了 `path` 这一项时；对应的文档尚未打开时不做事。
+    ///
+    /// 与 [`Self::open_pending`] 不同，`path` 就是文档路径时清除原有记录。访问文件系统，
+    /// 耗时同 [`Self::document_path`]。
+    pub fn choose_spelling(&mut self, path: &Path) {
+        let canonical = self.document_path(path);
+        let found = (self.documents.iter_mut()).find(|d| d.path.as_ref() == Some(&canonical));
+        if let Some(doc) = found {
+            doc.opened_path = (path != canonical).then(|| path.to_path_buf());
+        }
     }
 
     /// 第 `index` 个标签尚未读取（[`Document::pending`]）时在当前线程读入文件，返回是否已读取。
@@ -255,7 +279,7 @@ impl Editor {
             path: doc.path.clone()?,
             as_text: doc.reads_as_text(),
             hex: doc.reads_as_hex(),
-            encoding: doc.reads_with(),
+            encoding: doc.chosen_encoding(),
             new: doc.reads_as_new(),
             progress: ReadProgress::default(),
         })
@@ -567,25 +591,27 @@ impl Editor {
 
     /// 关闭第 `index` 个标签并返回其文档；`index` 越界时返回 `None`。
     ///
-    /// 关闭活动标签后，活动标签切换到右侧相邻的标签；右侧没有标签时切换到左侧。文档的书签
-    /// 存入 [`Self::bookmarks`]，折叠的块存入 [`Self::folds`]。
+    /// 关闭活动标签后返回打开它的来源标签（见 [`Self::set_tab_opener`]）；没有来源时切换到右侧
+    /// 相邻的标签，右侧没有时切换到左侧。文档的书签存入 [`Self::bookmarks`]，折叠的块存入
+    /// [`Self::folds`]。
     pub fn close(&mut self, index: usize) -> Option<Document> {
         if index >= self.panes.shown {
             return None;
         }
+        let id = self.documents[index].id;
+        let opener = self.panes.take_opener(self.panes.focused, id);
         self.panes.shown -= 1;
         // 其他窗格里还开着：只从前台窗格去掉，文档留着。
-        if self.panes.elsewhere(self.documents[index].id) {
+        let closed = if self.panes.elsewhere(id) {
             let mut document = self.documents.remove(index);
             document.forget_view(self.panes.focused);
             self.documents.push(document);
-            self.after_close(index);
-            return None;
-        }
-
-        let document = self.forget(index);
-        self.after_close(index);
-        Some(document)
+            None
+        } else {
+            Some(self.forget(index))
+        };
+        self.after_close(index, opener);
+        closed
     }
 
     /// 关闭文档 `id`，不管它是哪些窗格的标签。其他窗格因此没有标签时连窗格一起去掉；前台窗格
@@ -623,13 +649,16 @@ impl Editor {
         document
     }
 
-    /// 前台窗格的第 `index` 个标签去掉以后，活动标签换到右侧相邻的，右侧没有时换到左侧。
-    fn after_close(&mut self, index: usize) {
+    /// 前台窗格的第 `index` 个标签去掉以后调整活动标签：去掉的是活动标签时换到来源标签
+    /// `opener`，没有来源时换到右侧相邻的，右侧没有时换到左侧。
+    fn after_close(&mut self, index: usize, opener: Option<DocumentId>) {
         let shown = self.panes.shown;
         self.active = match self.active {
             _ if shown == 0 => None,
             Some(active) if active > index => Some(active - 1),
-            Some(active) if active == index => Some(index.min(shown - 1)),
+            Some(active) if active == index => opener
+                .and_then(|id| self.tabs().iter().position(|d| d.id == id))
+                .or(Some(index.min(shown - 1))),
             other => other,
         };
     }
@@ -656,8 +685,11 @@ impl Editor {
 
     /// 同步磁盘上 `from` 到 `to` 的改名（文件或目录）。
     ///
-    /// 路径位于 `from` 之下的已打开文档，以及未打开文件的书签，都改用 `to` 之下的新路径。
+    /// 路径位于 `from` 之下的已打开文档，以及未打开文件的书签，都改用 `to` 之下的新路径；
+    /// 文档在文件树中的写法（[`Document::opened_path`]）位于 `from` 之下时同样改用新路径。
     pub fn moved(&mut self, from: &Path, to: &Path) {
+        // `opened_path` 是文件树中的写法，直接与 `from`、`to` 比较。
+        let (tree_from, tree_to) = (from, to);
         // 文件树中的路径不解析符号链接，已打开文档的路径是 `document_path` 的写法（例如 `docs`
         // 是符号链接时，文档路径位于链接目标目录内）；两者换成同一写法后再做前缀比较。`from` 在
         // 磁盘上已不存在，`canonical_path` 会改为规范化 `from` 所在的目录。
@@ -665,6 +697,10 @@ impl Editor {
         for doc in &mut self.documents {
             if let Some(path) = doc.path.as_deref().and_then(|p| rebase(p, &from, &to)) {
                 doc.moved_to(path);
+            }
+            let opened = doc.opened_path.as_deref();
+            if let Some(path) = opened.and_then(|p| rebase(p, tree_from, tree_to)) {
+                doc.opened_path = (doc.path.as_ref() != Some(&path)).then_some(path);
             }
         }
         let moved: Vec<(PathBuf, PathBuf)> = self
@@ -877,9 +913,15 @@ impl LoadedFile {
 ///
 /// `fresh` 与 `slot` 使用相同的 `DocumentId`。界面层按（`DocumentId`，`revision`）缓存查找
 /// 结果、粘滞滚动、括号配对和后台解码的图片，因此新文档的 `revision` 必须大于旧文档的，
-/// 否则新内容会命中旧内容的缓存。用户设置的只读、窗口的列对齐设置随标签保留。
+/// 否则新内容会命中旧内容的缓存。用户设置的只读、选择的语言、窗口的列对齐设置随标签保留。
 fn replace_document(slot: &mut Document, mut fresh: Document) {
     fresh.revision += slot.revision + 1;
+    if fresh.path == slot.path {
+        fresh.opened_path = slot.opened_path.take();
+    }
+    if let Some(language) = slot.chosen_language() {
+        fresh.choose_language(language);
+    }
     if let (Some(old), Some(new)) = (slot.diff.as_deref(), fresh.diff.as_deref_mut()) {
         new.keep_blame(old);
     }
@@ -890,17 +932,23 @@ fn replace_document(slot: &mut Document, mut fresh: Document) {
     *slot = fresh;
 }
 
-/// 返回用于显示的名称：路径的最后一段；没有最后一段（如根目录）时返回整个路径。
-pub fn display_name(path: &Path) -> Cow<'_, str> {
-    // 远端路径：名字按远端的写法显示，根目录显示为 `目标:/`。
+/// 返回路径的最后一段（文件名或目录名），远端路径按远端的写法；没有最后一段（如根目录）时
+/// 返回 `None`。
+pub fn file_name(path: &Path) -> Option<Cow<'_, str>> {
     if let Some(remote) = winc_backend::locate(path) {
-        return match remote.name() {
-            [] => winc_backend::display(path).unwrap_or_default().into(),
-            name => String::from_utf8_lossy(name).into_owned().into(),
-        };
+        let name = remote.name();
+        return (!name.is_empty()).then(|| String::from_utf8_lossy(name).into_owned().into());
     }
-    path.file_name()
-        .map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy())
+    path.file_name().map(|name| name.to_string_lossy())
+}
+
+/// 返回用于显示的名称：路径的最后一段（见 [`file_name`]）；没有最后一段时返回整个路径，
+/// 远端的根目录显示为 `目标:/`。
+pub fn display_name(path: &Path) -> Cow<'_, str> {
+    file_name(path).unwrap_or_else(|| match winc_backend::locate(path) {
+        Some(_) => winc_backend::display(path).unwrap_or_default().into(),
+        None => path.to_string_lossy(),
+    })
 }
 
 /// 返回用于显示的路径。

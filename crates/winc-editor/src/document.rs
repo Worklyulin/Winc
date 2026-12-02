@@ -39,17 +39,20 @@ use large::LargeText;
 use winc_preview::image::Picture;
 use winc_preview::table::Table;
 
+mod brackets;
 pub(crate) mod content;
 pub(crate) mod disk;
 pub mod editorconfig;
 mod edits;
 pub mod encoding;
 mod indentation;
+pub(crate) mod lsp;
 mod parked;
 pub(crate) use parked::Parked;
 pub(crate) mod large;
 mod preview;
 pub(crate) mod progress;
+mod provisional;
 #[cfg(test)]
 mod tests;
 
@@ -470,6 +473,9 @@ pub struct Document {
     pub id: DocumentId,
     /// 对应的磁盘文件；未命名文档和输出标签没有路径。
     pub path: Option<PathBuf>,
+    /// 打开此标签时选用的、与文档路径写法不同的路径（例如指向该文件的符号链接），供文件树定位；
+    /// 与文档路径相同时为 `None`。可能已经失效，使用前核对它仍指向该文档。
+    pub opened_path: Option<PathBuf>,
     /// 当前选区；`anchor` 与 `head` 相同时表示光标。
     ///
     /// 有多个光标时是其中的主选区，其余的见 `Document::extra`。
@@ -480,6 +486,8 @@ pub struct Document {
     pub history: History,
     /// 逐行的词法高亮状态。
     pub highlighter: Highlighter,
+    /// 括号对解析结果。只在需要绘制括号对引导线时构建（见 [`Document::update_brackets`]）。
+    brackets: Option<Box<winc_syntax::Brackets>>,
     /// 文件的换行风格；新插入的换行使用同一风格。
     pub line_ending: LineEnding,
     /// 文件的编码；保存时按它写回。
@@ -533,10 +541,14 @@ pub struct Document {
     /// 未命名文档在标签上显示的名字（见 [`Document::make_untitled`]）；为 `None` 时显示
     /// `untitled`。有路径时不使用。
     pub untitled_name: Option<String>,
+    /// 未命名文档的初始文本是否为空。
+    empty_origin: bool,
     /// 阅读标签的内容：编辑区显示排版后的 Markdown，没有可切换的源代码，文本为空。
     pub reading: Option<Reading>,
     /// 文本每变化一次加 1，搜索结果等缓存据此判断是否失效。
     pub revision: u64,
+    /// 接入语言服务器时的待同步改动与诊断。未接入时为 `None`。
+    pub(crate) lsp: Option<Box<lsp::Attached>>,
     /// 滚动位置的首行（行，从 0 起，可以是小数，用于平滑滚动）。
     pub scroll_line: f64,
     /// 横向滚动的偏移（像素）。
@@ -599,6 +611,9 @@ pub struct Document {
     /// 用户通过「通过编码重新打开」选的编码：之后从磁盘重新读取时按它解码，不再识别编码，也不
     /// 再判断是否二进制。
     chosen: Option<Encoding>,
+    /// 语言是否经 [`Document::choose_language`] 指定，而不是按文件名识别：为真时现场和备份记下
+    /// 该语言，下次启动时恢复。
+    language_chosen: bool,
     /// 按 Unicode 转义读入时各行原来的写法：保存时未修改的行按它写回。
     escape_origin: Option<std::sync::Arc<charset::EscapeOrigin>>,
 }
@@ -634,10 +649,12 @@ impl Document {
         Self {
             id,
             path: None,
+            opened_path: None,
             selection: Selection::default(),
             goal_cell: None,
             history: History::default(),
             highlighter: Highlighter::new(winc_syntax::detect("")),
+            brackets: None,
             line_ending: LineEnding::default(),
             encoding: Encoding::Utf8,
             detected_indent: None,
@@ -659,8 +676,10 @@ impl Document {
             rendered: false,
             title: None,
             untitled_name: None,
+            empty_origin: text.rope().is_some_and(|rope| rope.len_chars() == 0),
             reading: None,
             revision: 0,
+            lsp: None,
             scroll_line: 0.0,
             scroll_x: 0.0,
             extra: Default::default(),
@@ -690,6 +709,7 @@ impl Document {
             pending_hex: false,
             pending_new: false,
             chosen: None,
+            language_chosen: false,
             escape_origin: None,
         }
     }
@@ -739,6 +759,7 @@ impl Document {
         }
         if let Some(title) = self.title.take() {
             self.untitled_name = Some(title);
+            self.empty_origin = self.text.end_pos() == 0;
             self.readonly = false;
         }
     }
@@ -1261,6 +1282,7 @@ impl Document {
             .take(SHEBANG_CHARS)
             .collect();
         self.choose_language(winc_syntax::detect_with_first_line(file_name, &first_line));
+        self.language_chosen = false;
     }
 
     /// 改用状态栏中选择的语言 `language`：重建高亮状态，并使按内容缓存的结果失效，见
@@ -1269,6 +1291,7 @@ impl Document {
     /// 文件重命名或另存为之后按新文件名重新识别。
     /// 预览或分栏中的文档换成预览方式不同的语言时先回到源代码。
     pub fn choose_language(&mut self, language: &'static winc_syntax::Language) {
+        self.language_chosen = true;
         if self.preview_mode() != PreviewMode::Source
             && PreviewKind::of(language) != self.preview_kind()
         {
@@ -1280,6 +1303,11 @@ impl Document {
         self.revision += 1;
         self.columns = None;
         self.follow_unicode_escapes();
+    }
+
+    /// 返回经 [`Document::choose_language`] 指定的语言；语言按文件名识别时返回 `None`。
+    pub fn chosen_language(&self) -> Option<&'static winc_syntax::Language> {
+        self.language_chosen.then(|| self.highlighter.language())
     }
 
     /// 标签上显示的名字：输出标签用 `title`，否则用文件名；未命名文档用 `untitled_name`，没有
@@ -1297,11 +1325,18 @@ impl Document {
     /// 是否有未保存的修改。
     pub fn is_dirty(&self) -> bool {
         self.history.is_dirty()
+            && !(self.path.is_none() && self.empty_origin && self.text.end_pos() == 0)
     }
 
     /// 最近一次读写时磁盘文件的修改时间。
     pub fn disk_mtime(&self) -> Option<Stamp> {
         self.disk_mtime
+    }
+
+    /// 最近一次读写时磁盘文件的修改时间和长度（字节）。文件每被读写一次都可能改变，按磁盘上的
+    /// 内容算出的结果（例如与已保存版本的改动）据此判断是否过时。
+    pub fn disk_stamp(&self) -> (Option<Stamp>, u64) {
+        (self.disk_mtime, self.disk_len)
     }
 
     /// 恢复备份中上次未保存的内容，返回备份写入后磁盘文件是否被外部修改；无法恢复时返回 `None`。
@@ -1358,6 +1393,7 @@ impl Document {
         if self.readonly || self.locked || self.all_locked {
             return;
         }
+        let transaction = self.leave_provisional_for(transaction);
 
         // 只有一处改动时记下字节范围，按改动前的文本换算。
         let bytes = match (&transaction.changes[..], self.text.rope()) {
@@ -1378,6 +1414,7 @@ impl Document {
             whole: &mut self.whole,
             marks: &mut self.marks,
             parked: &mut self.parked,
+            lsp: &mut self.lsp,
         });
         self.selection = transaction.after.clamped(self.text.end_pos());
         let extra = transaction.extra_after.clone();
@@ -1398,34 +1435,6 @@ impl Document {
         if !extra.is_empty() {
             self.restore_extra(extra);
         }
-    }
-
-    /// 返回从版本 `revision` 至今的改动合并成的一处字节改动，范围覆盖其间的每次改动。
-    ///
-    /// 版本未变、早于最近 64 次改动、其间某次改动有多处（多个光标），或发生了编辑以外的变化
-    /// （从磁盘重新读取）时返回 `None`。
-    pub fn byte_edit_since(&self, revision: u64) -> Option<ByteEdit> {
-        self.edits.bytes_since(revision, self.revision)
-    }
-
-    /// 记录最近一次改动（`revision` 已递增）的起始行 `line` 和起始位置 `offset`（字符偏移）。
-    fn note_edit(&mut self, line: usize, offset: usize) {
-        self.edits.push(self.revision, line, offset);
-    }
-
-    /// 返回从版本 `revision` 至今始终未变的开头行数：此后的每次改动都位于这些行之下。
-    ///
-    /// 只记录最近 64 次改动；版本更早，或期间发生了编辑以外的变化（从磁盘重新读取、
-    /// 更换语言）时返回 0。版本未变时返回 `usize::MAX`。
-    pub fn unchanged_lines_since(&self, revision: u64) -> usize {
-        self.edits.unchanged_since(revision, self.revision).0
-    }
-
-    /// 返回从版本 `revision` 至今始终未变的开头字符数：此后的每次改动都从这些字符之后开始。
-    ///
-    /// 无法确定与版本未变时的返回值同 [`Document::unchanged_lines_since`]。
-    pub fn unchanged_chars_since(&self, revision: u64) -> usize {
-        self.edits.unchanged_since(revision, self.revision).1
     }
 
     /// 处理文本变化的后续工作：让变化所在行起的高亮失效，递增 `revision`，刷新折叠。

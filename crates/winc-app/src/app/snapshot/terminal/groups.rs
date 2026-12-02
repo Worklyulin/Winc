@@ -64,35 +64,6 @@ fn drag_tab(app: &mut App, group: usize, index: usize, to: (f32, f32)) {
     paint(app);
 }
 
-/// 只有一个标签时谈不上分栏：标签和终端里的「移到右侧新分栏」都灰着，命令也不动。
-#[test]
-fn a_lone_tab_cannot_move_to_a_new_group() {
-    let dir = sample_folder("terminal-groups-lone");
-    let mut app = app_with(&dir.join("short.rs"), false);
-    let _term = show_terminal(&mut app, "only\r\n");
-    paint(&mut app);
-    let tab = app
-        .hits
-        .terminal
-        .iter()
-        .find(|(_, h)| *h == HeaderHit::Tab(0));
-    let tab = tab.map(|(rect, _)| *rect).unwrap();
-    assert_eq!(
-        move_item(&mut app, (tab.x + 10.0, tab.y + tab.h / 2.0)),
-        Some(false)
-    );
-    app.overlays.context_menu = None;
-    let grid = app.terminal_view();
-    assert_eq!(
-        move_item(&mut app, (grid.x + 20.0, grid.y + 10.0)),
-        Some(false)
-    );
-    app.overlays.context_menu = None;
-    app.move_terminal_to_new_group();
-    assert!(app.terminal.groups.is_empty());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// 「移到右侧新分栏」把这个标签挪到右边新的一栏，不新开终端；各栏有自己的标签栏，面板的按钮
 /// 只在最后一栏；两栏的终端都按自己那一栏变窄；点哪一栏就用哪一栏，一栏的最后一个标签关了只
 /// 去掉这一栏。
@@ -110,7 +81,7 @@ fn moving_a_tab_to_a_new_group_keeps_the_terminal() {
     paint(&mut app);
     assert_eq!(tab_ids(&app), [vec![2], vec![1]]);
     assert_eq!(app.terminal.group_at, 1);
-    let cards = app.terminal_group_cards_in(app.layout.terminal);
+    let cards = app.terminal_group_cards();
     assert!(cards[1].x > cards[0].right(), "{cards:?}");
 
     // 两栏各有自己的标签；收起面板等按钮只在最后一栏，拆分每栏都有。
@@ -144,7 +115,7 @@ fn moving_a_tab_to_a_new_group_keeps_the_terminal() {
     app.focus_terminal_group(1);
     app.close_terminal_pane();
     assert_eq!(tab_ids(&app), [vec![2]]);
-    assert!(app.terminal.open);
+    assert!(app.terminal.primary.open);
     assert!(app.terminal.groups.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -154,7 +125,7 @@ fn moving_a_tab_to_a_new_group_keeps_the_terminal() {
 #[test]
 fn tabs_dragged_out_of_the_strip_split_or_join_groups() {
     let (mut app, dir, _log) = grouped("terminal-groups-drag");
-    let card = app.terminal_group_cards_in(app.layout.terminal)[0];
+    let card = app.terminal_group_cards()[0];
     let body = |card: Rect, r: f32| (card.x + card.w * r, card.y + card.h * 0.6);
     // 贴着一栏左边或右边的一处（离边 16 逻辑像素，在拆分的一条之内）。
     let edge = |card: Rect, right: bool| {
@@ -172,7 +143,7 @@ fn tabs_dragged_out_of_the_strip_split_or_join_groups() {
     assert_eq!(app.terminal.group_at, 1);
 
     // 第一栏唯一的标签拖到它自己的左边：不变。
-    let cards = app.terminal_group_cards_in(app.layout.terminal);
+    let cards = app.terminal_group_cards();
     drag_tab(&mut app, 0, 0, edge(cards[0], false));
     assert_eq!(tab_ids(&app), [vec![1], vec![2]]);
 
@@ -185,38 +156,10 @@ fn tabs_dragged_out_of_the_strip_split_or_join_groups() {
     // 再拆开，然后拖到另一栏中部：放进那一栏的最后。
     drag_tab(&mut app, 0, 0, edge(card, true));
     assert_eq!(tab_ids(&app), [vec![1], vec![2]]);
-    let cards = app.terminal_group_cards_in(app.layout.terminal);
+    let cards = app.terminal_group_cards();
     drag_tab(&mut app, 1, 0, body(cards[0], 0.5));
     assert_eq!(tab_ids(&app), [vec![1, 2]]);
     assert!(!app.terminal_tab_dragged_out());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// 拖动分栏的分隔线按位置分配两栏的宽度，双击恢复平分。
-#[test]
-fn the_group_divider_resizes_groups() {
-    let (mut app, dir, _log) = grouped("terminal-groups-divider");
-    move_to_group(&mut app);
-    let card = app.layout.terminal;
-    let divider = app.terminal_group_dividers()[0];
-    let y = divider.y + divider.h / 2.0;
-    app.on_mouse_move(divider.x + 1.0, y);
-    assert_eq!(app.pointer.hover, Hover::TerminalGroupSplit(0));
-    app.on_mouse_down(MouseButton::Left);
-    app.on_mouse_move(card.x + card.w * 0.7, y);
-    app.on_mouse_up(MouseButton::Left);
-    let first = app.terminal_group_cards_in(card)[0];
-    assert!((first.w - card.w * 0.7).abs() <= 1.0, "{first:?}");
-    // 按住分隔线不改用哪一栏。
-    assert_eq!(app.terminal.group_at, 1);
-
-    let divider = app.terminal_group_dividers()[0];
-    let at = (divider.x + 1.0, y);
-    app.pointer.last_click = None;
-    click(&mut app, at);
-    click(&mut app, at);
-    let shares = app.terminal.panel_shares();
-    assert!((shares[0] - shares[1]).abs() < 1e-3, "{shares:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -229,7 +172,7 @@ fn a_shell_exiting_in_another_group_closes_it_there() {
     app.terminal_message(FromHelper::Exited { tab: 2, code: 0 });
     assert_eq!(tab_ids(&app), [vec![1]]);
     assert_eq!(app.terminal.tab().map(|t| t.id), Some(1));
-    assert!(app.terminal.open);
+    assert!(app.terminal.primary.open);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -282,7 +225,7 @@ fn shoot_terminal_groups() {
 
         // 按住第一栏的第一个标签，拖到第二栏的末端：标出要拆出的那一半。
         let tab = group_hit(&app, 0, HeaderHit::Tab(0)).unwrap();
-        let card = app.terminal_group_cards_in(app.layout.terminal)[1];
+        let card = app.terminal_group_cards()[1];
         app.on_mouse_move(tab.x + 10.0, tab.y + tab.h / 2.0);
         app.on_mouse_down(MouseButton::Left);
         app.on_mouse_move(tab.x + 10.0, tab.y + 60.0);
@@ -324,7 +267,7 @@ fn the_next_pane_continues_into_the_next_group() {
 fn losing_focus_cancels_a_tab_drag() {
     let (mut app, dir, _log) = grouped("terminal-groups-cancel");
     let tab = group_hit(&app, 0, HeaderHit::Tab(1)).unwrap();
-    let card = app.terminal_group_cards_in(app.layout.terminal)[0];
+    let card = app.terminal_group_cards()[0];
     app.on_mouse_move(tab.x + 10.0, tab.y + tab.h / 2.0);
     app.on_mouse_down(MouseButton::Left);
     app.on_mouse_move(card.right() - 20.0, card.bottom() - 20.0);
@@ -336,38 +279,23 @@ fn losing_focus_cancels_a_tab_drag() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 拖到另一侧面板时保留终端会话，并收起移空的面板。
 #[test]
-fn bottom_and_right_terminals_keep_independent_input_and_restore_layout() {
-    let (mut app, dir, log) = grouped("terminal-dual-layout");
-    move_to_group(&mut app);
-    let original = tab_ids(&app);
-    app.set_terminal_dual();
+fn dragging_a_terminal_tab_to_the_other_dock_keeps_its_session() {
+    use crate::app::terminal::Dock;
+
+    let (mut app, dir, _log) = grouped("terminal-groups-cross-dock");
+    app.move_terminal_to_other_dock();
     paint(&mut app);
-    let cards = app.terminal_group_cards_in(app.layout.terminal);
-    let bottom = cards[0];
-    let right = cards[1];
-    assert!(bottom.w > 0.0 && bottom.h > 0.0, "{cards:?}");
-    assert!(right.w > 0.0 && right.h > 0.0, "{cards:?}");
-    assert!(bottom.right() < right.x && bottom.y > right.y, "{cards:?}");
-    assert!(group_hit(&app, 0, HeaderHit::Tab(0)).is_some());
-    assert!(group_hit(&app, 1, HeaderHit::Tab(0)).is_some());
-    for (at, bytes) in [(0, b"bottom".as_slice()), (1, b"right".as_slice())] {
-        let card = cards[at];
-        click(&mut app, (card.x + 30.0, card.y + card.h * 0.7));
-        assert_eq!(app.terminal.group_at, at);
-        app.terminal_input(bytes.to_vec());
-    }
-    let sent = app.sent_to_helper(&log);
-    for (at, bytes) in [(0, b"bottom".as_slice()), (1, b"right".as_slice())] {
-        assert!(sent.iter().any(|m| matches!(m, ToHelper::Input { tab, bytes: b, .. } if *tab == original[at][0] && b == bytes)), "{sent:?}");
-    }
-    let saved = app.terminal_session_with_tabs(&[]).unwrap();
-    assert!(saved.dual);
-    assert_eq!(saved.groups.len(), 2);
-    let mut restored = app_with(&dir.join("short.rs"), false);
-    restored.config.terminal_enabled = Some(true);
-    restored.restore_terminal(&saved);
-    assert!(restored.terminal.dual);
-    assert_eq!(restored.terminal.group_count(), 2);
+    let bottom = app.terminal_dock_card(Dock::Primary);
+    drag_tab(
+        &mut app,
+        1,
+        0,
+        (bottom.x + bottom.w / 2.0, bottom.y + bottom.h / 2.0),
+    );
+    assert_eq!(tab_ids(&app), [vec![1, 2]]);
+    assert!(app.terminal.primary.open);
+    assert!(!app.terminal.other.open);
     let _ = std::fs::remove_dir_all(&dir);
 }

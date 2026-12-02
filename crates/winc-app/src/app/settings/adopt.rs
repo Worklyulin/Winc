@@ -52,17 +52,26 @@ impl App {
         let git = old.git_enabled != new.git_enabled;
         let git_program = old.git_path != new.git_path;
         let scan_depth = old.repository_scan_depth != new.repository_scan_depth;
+        let trust_all = old.git_trust_all_repositories != new.git_trust_all_repositories;
         let forget_credentials = old.git_remember_credentials != Some(false)
             && new.git_remember_credentials == Some(false);
+        let forget_passwords = old.remote_remember_passwords == Some(true)
+            && new.remote_remember_passwords != Some(true);
         let title_bar = old.ui_native_title_bar != new.ui_native_title_bar;
         let stop_terminal =
             old.terminal_enabled != new.terminal_enabled && new.terminal_enabled == Some(false);
         let stop_remote =
             old.remote_enabled != new.remote_enabled && new.remote_enabled != Some(true);
+        let lsp_module = old.lsp_enabled != new.lsp_enabled;
+        let extension_languages = old.extension_languages != new.extension_languages;
+        let terminal_position = old.terminal_right != new.terminal_right;
 
         if fonts || glyph_language {
             // 别的窗口已经用上了这些字体，这里也用得上；万一用不上，留着原来的字体。
             let _ = self.apply_fonts();
+        } else if old.editor_line_height != new.editor_line_height {
+            // 行高只影响度量和排版，不必重新加载字体。
+            self.apply_font_sizes();
         }
         if zoom {
             self.apply_zoom();
@@ -78,6 +87,9 @@ impl App {
         }
         if sticky {
             self.caches.sticky_cache = None;
+        }
+        if extension_languages {
+            self.extension_languages_changed();
         }
         if wrap {
             self.word_wrap_changed();
@@ -116,15 +128,26 @@ impl App {
             self.git_program_changed();
         } else if scan_depth {
             self.git_scan_repositories();
+        } else if trust_all {
+            self.git_trust_all_changed();
         }
         if forget_credentials {
             crate::app::git::question::forget_credentials();
+        }
+        if forget_passwords {
+            crate::app::remote::passwords::forget_all();
         }
         if stop_terminal {
             self.stop_terminal();
         }
         if stop_remote {
             self.stop_remote();
+        }
+        if lsp_module {
+            self.lsp_module_changed();
+        }
+        if terminal_position {
+            self.terminal_position_changed();
         }
         // 模块关闭后它的那一页不再列出：设置停在该页时改到「模块」页。
         let page = self.settings.selected.page();

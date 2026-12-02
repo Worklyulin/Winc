@@ -16,7 +16,7 @@ pub(super) fn draw_branches_button(
     parts: &LogParts,
     hits: &mut Vec<(Rect, LogTarget)>,
 ) {
-    let p = app.palette;
+    let p = &*app.palette;
     let button = parts.branches_button();
     let hovered = app.pointer.hover == Hover::Log(LogTarget::BranchesToggle);
     // 按要切换到的状态画：关闭途中按钮已经弹起，打开途中已经按下。
@@ -44,7 +44,7 @@ pub(super) fn draw_branches(
     if area.w <= 0.0 {
         return 0.0;
     }
-    let p = app.palette;
+    let p = &*app.palette;
     // 右边缘可以左右拖动，悬停或拖动时改为较粗的强调色线条（与列表、详情之间的分隔线相同）。
     let resizing = app.log_branches_resizing();
     let edge_hovered = app.pointer.hover == Hover::Log(LogTarget::BranchesEdge);
@@ -86,7 +86,13 @@ pub(super) fn draw_branches(
         let hovered = fold.is_none() && idle && app.pointer.hover == Hover::Log(target);
         let named = |name: Option<&String>| name.is_some_and(|n| filter.contains(n));
         let chosen = match row {
-            BranchRow::All => filter.is_empty(),
+            BranchRow::All => filter.is_empty() && view.query.branch_scope == BranchScope::All,
+            BranchRow::LocalAll => {
+                filter.is_empty() && view.query.branch_scope == BranchScope::Local
+            }
+            BranchRow::RemoteAll => {
+                filter.is_empty() && view.query.branch_scope == BranchScope::Remote
+            }
             BranchRow::Branch { index, .. } => named(app.git.branches.get(*index).map(|b| &b.name)),
             BranchRow::Tag(index) => named(app.git.tags.get(*index)),
             _ => false,
@@ -154,7 +160,7 @@ fn draw_branch_row(
     row: &BranchRow,
     line: &BranchLine<'_>,
 ) -> BranchOut {
-    let p = app.palette;
+    let p = &*app.palette;
     let (x, _) = line.lane.content;
     let band = line.row;
     let cy = band.y + BRANCH_ROW / 2.0;
@@ -186,10 +192,14 @@ fn draw_branch_row(
         }
     };
     match row {
-        BranchRow::All => {
+        BranchRow::All | BranchRow::LocalAll | BranchRow::RemoteAll => {
             plain(frame, 0);
             let text = arrow_x(x, 0) + 10.0;
-            let title = t!("git-log-all-branches");
+            let title = match row {
+                BranchRow::LocalAll => t!("git-log-local-branches"),
+                BranchRow::RemoteAll => t!("git-log-remote-branches"),
+                _ => t!("git-log-all-branches"),
+            };
             ui_text(frame, app, text, band, title, p.text, line.clip);
             BranchOut {
                 spill: None,

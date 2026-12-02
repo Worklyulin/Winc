@@ -106,13 +106,13 @@ fn a_folder_can_be_added_to_the_window_and_removed() {
 
     // 重复添加、添加其中的子目录：说明原因，不改变列表。
     app.add_folder(&other.join("src"));
-    let notice = app.notice.text.take();
+    let notice = app.notices.take_text();
     assert_eq!(
         notice.as_deref(),
         Some(winc_i18n::t!("workspace-add-folder-overlaps"))
     );
     assert_eq!(app.extra_folders().len(), 1);
-    shoot(&mut app, "folders-two");
+    shoot_if_asked(&mut app, "folders-two");
 
     // 有附加的目录时项目菜单里可以给这一组起名：输入框里是现在的名字，留空恢复为目录名。
     assert!(project(&mut app).contains(&MenuCommand::RenameGroup));
@@ -197,7 +197,7 @@ fn a_folder_can_be_added_to_the_window_and_removed() {
         elsewhere.on_mouse_move(row.x + 30.0, row.y + row.h / 2.0);
     }
     paint(&mut elsewhere);
-    shoot(&mut elsewhere, "folders-recent");
+    shoot_if_asked(&mut elsewhere, "folders-recent");
     elsewhere.overlays.context_menu = None;
 
     // 子菜单里点打开的目录：单独打开它，不带其他目录；这一组仍记在会话里。
@@ -259,7 +259,7 @@ fn a_folder_can_be_added_to_the_window_and_removed() {
     later.state = state;
     later.open_folder_now(&main);
     assert!(later.extra_folders().is_empty());
-    let notice = later.notice.text.take().unwrap_or_default();
+    let notice = later.notices.take_text().unwrap_or_default();
     assert!(notice.contains("folders-gone"), "{notice}");
 
     // 移除：只从窗口中移除，磁盘上的内容不动，文件树回到只列打开的目录。
@@ -428,7 +428,7 @@ fn added_folders_come_back_when_the_last_folder_is_restored_at_launch() {
     let session = state.last_session().unwrap();
     assert!(crate::open_session_folder(&mut editor, session));
     crate::app::restore_at_launch(&mut editor, Some(session), None);
-    let mut app = App::new(editor, None, Bench::from_env(), Config::default());
+    let mut app = App::for_test(editor, Config::default());
     app.state = state;
     app.restore_launch_group();
     assert_eq!(app.editor.root(), Some(main.as_path()));

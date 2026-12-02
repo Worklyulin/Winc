@@ -3,6 +3,7 @@
 use winc_config::RenderWhitespace;
 
 use super::*;
+use crate::view::shaped::{self, SHAPED_RUN};
 
 /// 标出删除位置：在 `(x, y)` 所在的行间分界上绘制一个朝右的小三角，`lit` 为真时尺寸大一号。
 pub(super) fn draw_deleted_mark(
@@ -16,36 +17,66 @@ pub(super) fn draw_deleted_mark(
     for i in 0..half as usize {
         let h = (half - i as f32) * 2.0;
         let column = Rect::new(x + i as f32, y - h / 2.0, 1.0, h);
-        frame.rect_clipped(column, color, 0.0, clip);
+        frame.rect_clipped(column, 0.0, color, clip);
     }
 }
 
-/// 返回代码中 `kind` 类文字使用的字体：注释用斜体，其余用正体。
-fn token_font(kind: TokenKind) -> FontKind {
-    match kind {
-        TokenKind::Comment => FontKind::MonoItalic,
-        _ => FontKind::Mono,
+/// 返回代码中 `kind` 类文字的等宽字体，按设置为注释使用斜体。
+pub(in crate::view) fn token_font(kind: TokenKind, size: f32, italic_comments: bool) -> Font {
+    let mut font = Font::mono(size);
+    font.italic = italic_comments && kind == TokenKind::Comment;
+    font
+}
+
+/// 按升序且互不重叠的列范围 `faded` 判断各列是否变淡；列须按升序查询。
+struct Fade<'a> {
+    /// 变淡的列范围。
+    ranges: &'a [Range<usize>],
+    /// 第一个终点在已查询的列之后的范围。
+    next: usize,
+}
+
+impl<'a> Fade<'a> {
+    /// 创建从第 0 列开始查询的状态。
+    fn new(ranges: &'a [Range<usize>]) -> Self {
+        Self { ranges, next: 0 }
+    }
+
+    /// 返回第 `col` 列是否变淡，以及与第 `col` 列状态相同的一段的终点（不含）。
+    fn at(&mut self, col: usize) -> (bool, usize) {
+        while self.ranges.get(self.next).is_some_and(|r| r.end <= col) {
+            self.next += 1;
+        }
+        match self.ranges.get(self.next) {
+            Some(r) if r.start <= col => (true, r.end),
+            Some(r) => (false, r.start),
+            None => (false, usize::MAX),
+        }
     }
 }
 
 /// 绘制自动换行时一行中的一段（`range` 范围内的字符），从第 `start` 格开始（后续各段先留出缩进），
-/// 返回绘制结束时的格数。
+/// 基线为 `baseline`，返回绘制结束时的格数。`faded` 中的列改用 [`Palette::text_dim`]。
 pub(super) fn draw_glyph_run(
     app: &App,
     frame: &mut Frame<'_>,
-    (chars, range, tokens): (&[char], Range<usize>, &[winc_syntax::Token]),
-    (origin_x, start): (f32, usize),
-    baseline: f32,
+    (chars, range): (&[char], Range<usize>),
+    (tokens, faded): (&[winc_syntax::Token], &[Range<usize>]),
+    (origin_x, start, baseline): (f32, usize, f32),
     tab_width: usize,
     clip: Rect,
 ) -> usize {
-    let p = app.palette;
+    let p = &*app.palette;
     let cell = app.metrics.cell;
+    let italic_comments = app.italic_comments();
     let mut cells = start;
     let mut token = tokens.partition_point(|t| t.end <= range.start);
     // emoji 序列随首字符整体绘制；`joined` 之前的字符已经绘制。
     let mut joined = range.start;
     let mut behind = text::Behind::before(chars, range.start);
+    // 需要整形的一段文字绘制到本段末尾为止，下一段从断开处接着绘制。
+    let segment = &chars[..range.end];
+    let mut fade = Fade::new(faded);
     for col in range {
         let c = chars[col];
         let width = behind.cells(c, cells, tab_width);
@@ -61,9 +92,12 @@ pub(super) fn draw_glyph_run(
             .get(token)
             .filter(|t| t.start <= col)
             .map_or(TokenKind::Text, |t| t.kind);
-        let font = (token_font(kind), app.fonts.code, cell);
-        let (at, color) = ((x, baseline), p.token(kind));
-        joined = col + draw_grid_char(frame, font, at, (chars, col), color, clip);
+        let font = (token_font(kind, app.fonts.code, italic_comments), cell);
+        let color = match fade.at(col).0 {
+            true => p.text_dim,
+            false => p.token(kind),
+        };
+        joined = col + draw_grid_char(frame, font, (x, baseline), (segment, col), color, clip);
     }
     cells
 }
@@ -100,19 +134,30 @@ pub(super) fn wrapped_spans(
     }
 }
 
-/// 第 `col` 个字符（空格或制表符）在 `mode` 下是否显示；`trailing` 是行尾空白开始的列，
-/// `selected` 表示该列是否在选区内。
+/// 第 `col` 列的空格或制表符在 `mode` 下是否显示。
+///
+/// `boundary` 是行首空白结束或行尾空白开始的列，`selected` 表示该列是否在选区内。
 pub(in crate::view) fn whitespace_shown(
     mode: RenderWhitespace,
     col: usize,
-    trailing: usize,
+    boundary: usize,
     selected: impl FnOnce() -> bool,
 ) -> bool {
     match mode {
         RenderWhitespace::None => false,
         RenderWhitespace::Selection => selected(),
-        RenderWhitespace::Trailing => col >= trailing,
+        RenderWhitespace::Leading => col < boundary,
+        RenderWhitespace::Trailing => col >= boundary,
         RenderWhitespace::All => true,
+    }
+}
+
+/// 返回绘制行首或行尾空白时所需的边界列。
+pub(in crate::view) fn whitespace_boundary(mode: RenderWhitespace, chars: &[char]) -> usize {
+    match mode {
+        RenderWhitespace::Leading => chars.iter().take_while(|c| matches!(c, ' ' | '\t')).count(),
+        RenderWhitespace::Trailing => trailing_whitespace(chars),
+        _ => chars.len(),
     }
 }
 
@@ -145,7 +190,7 @@ pub(in crate::view) fn draw_whitespace_mark(
     let mid = y + app.fonts.line_height / 2.0;
     if c == ' ' {
         let dot = Rect::new(x + width / 2.0 - DOT / 2.0, mid - DOT / 2.0, DOT, DOT);
-        frame.rect_clipped(dot, color, DOT / 2.0, clip);
+        frame.rect_clipped(dot, DOT / 2.0, color, clip);
     } else {
         let shaft = Rect::new(
             x + TAB_PAD,
@@ -153,7 +198,7 @@ pub(in crate::view) fn draw_whitespace_mark(
             (width - 2.0 * TAB_PAD).max(1.0),
             1.0,
         );
-        frame.rect_clipped(shaft, color, 0.0, clip);
+        frame.rect_clipped(shaft, 0.0, color, clip);
         let head = (shaft.right() - app.metrics.cell / 4.0, mid);
         crate::icons::chevron(
             frame,
@@ -178,9 +223,25 @@ pub(in crate::view) fn draw_glyphs(
     tab_width: usize,
     clip: Rect,
 ) -> usize {
-    let p = app.palette;
+    let text = (chars, tokens, &[][..]);
+    draw_faded_glyphs(app, frame, text, (origin_x, baseline), tab_width, clip)
+}
+
+/// 绘制一行的字符，按 `tokens` 着色，`faded`（升序且互不重叠的列范围）中的列改用
+/// [`Palette::text_dim`]；返回本行占用的格数。
+pub(in crate::view) fn draw_faded_glyphs(
+    app: &App,
+    frame: &mut Frame<'_>,
+    (chars, tokens, faded): (&[char], &[winc_syntax::Token], &[Range<usize>]),
+    (origin_x, baseline): (f32, f32),
+    tab_width: usize,
+    clip: Rect,
+) -> usize {
+    let p = &*app.palette;
+    let mut fade = Fade::new(faded);
     let cell = app.metrics.cell;
     let ligatures = app.config.editor_font_ligatures == Some(true);
+    let italic_comments = app.italic_comments();
     let mut cells = 0;
     let mut token = 0;
     // emoji 序列和连字的一段随首字符整体绘制；`joined` 之前的字符已经绘制。
@@ -199,8 +260,9 @@ pub(in crate::view) fn draw_glyphs(
         if c == ' ' || c == '\t' || col < joined {
             continue;
         }
-        // 序列的首字符在裁剪框左侧时仍需绘制：合成的图形可能延伸到裁剪框内。
-        if x + width as f32 * cell < clip.x && chars.get(col + 1).is_none_or(|&n| n < '\u{200d}') {
+        // 序列和字素簇的首字符在裁剪框左侧时仍需绘制：合成的图形可能延伸到裁剪框内。
+        let joins = |n: char| n >= '\u{200d}' || text::shaping::needs_shaping(n);
+        if x + width as f32 * cell < clip.x && !chars.get(col + 1).is_some_and(|&n| joins(n)) {
             continue;
         }
 
@@ -210,16 +272,19 @@ pub(in crate::view) fn draw_glyphs(
 
         let current = tokens.get(token).filter(|t| t.start <= col);
         let kind = current.map_or(TokenKind::Text, |t| t.kind);
-        let font = (token_font(kind), app.fonts.code, cell);
-        let (at, color) = ((x, baseline), p.token(kind));
-        // 连字只在同一种颜色之内：到所在记号的末尾，或到下一个记号的开头。
+        let font = (token_font(kind, app.fonts.code, italic_comments), cell);
+        let (dim, fade_end) = fade.at(col);
+        let color = if dim { p.text_dim } else { p.token(kind) };
+        let at = (x, baseline);
+        // 连字只在同一种颜色之内：到所在记号的末尾，或到下一个记号的开头；也不跨过变淡的边界。
         let limit = match current {
             Some(t) => t.end,
             None => tokens.get(token).map_or(chars.len(), |t| t.start),
-        };
+        }
+        .min(fade_end);
         if ligatures && let Some(end) = ligature_run(chars, col, limit) {
             let run: String = chars[col..end].iter().collect();
-            if frame.cell_ligatures(font.0, font.1, at, cell, &run, color, clip) {
+            if frame.cell_ligatures(font.0, at, cell, &run, color, clip) {
                 joined = end;
                 continue;
             }
@@ -258,7 +323,7 @@ pub(super) fn draw_columns(
     clip: Rect,
 ) -> usize {
     use winc_syntax::columns::COLUMN_KINDS;
-    let p = app.palette;
+    let p = &*app.palette;
     let cell = app.metrics.cell;
     let mut joined = 0;
     for (col, &c) in chars.iter().enumerate() {
@@ -279,14 +344,11 @@ pub(super) fn draw_columns(
             p.token(COLUMN_KINDS[field % COLUMN_KINDS.len()])
         };
         // 按字符自身的宽度绘制，不计入为对齐而留出的空白。
-        let font = (FontKind::Mono, app.fonts.code, cell);
+        let font = (Font::mono(app.fonts.code), cell);
         joined = col + draw_grid_char(frame, font, (x, baseline), (chars, col), color, clip);
     }
     positions.last().copied().unwrap_or(0)
 }
-
-#[cfg(test)]
-mod tests;
 
 impl App {
     /// 为文档 `doc` 第 `line` 行的字符 `chars` 着色，结果写入 `tokens`，返回下一行行首的状态；
@@ -327,32 +389,105 @@ impl App {
     }
 }
 
-/// 在等宽网格上绘制 `chars[col]`，返回已处理的字符数：该字符及其后属于同一 emoji 序列的字符。
+/// 在等宽网格上绘制从 `chars[col]` 起的一个单位，返回已处理的字符数，见 [`draw_grid_unit`]。
 ///
-/// 序列由 emoji 字体合成一个图形，占 [`text::sequence_cells`] 给出的列数；无法合成时只绘制首字符。
-/// `(font, size, cell)` 是字体、字号和一格的宽度，`(x, baseline)` 是该字符所在格的左边缘和基线。
+/// emoji 序列占 [`text::sequence_cells`] 给出的列数，无法合成时只绘制首字符。`chars` 截止到
+/// 本段末尾（自动换行时一行中的一段）；`(font, cell)` 是字体和一格的宽度，`(x, baseline)` 是该
+/// 字符所在格的左边缘和基线。
 pub(in crate::view) fn draw_grid_char(
     frame: &mut Frame<'_>,
-    (font, size, cell): (FontKind, f32, f32),
-    (x, baseline): (f32, f32),
+    font: (Font, f32),
+    at: (f32, f32),
     (chars, col): (&[char], usize),
     color: Color,
     clip: Rect,
 ) -> usize {
-    let c = chars[col];
-    let next = chars.get(col + 1).copied();
+    draw_grid_unit(frame, font, at, &chars[col..], true, color, clip)
+}
+
+/// 与 [`draw_grid_char`] 相同，需要整形的一段文字只画开头的一个字形簇：块状光标下的字。
+pub(in crate::view) fn draw_grid_cluster(
+    frame: &mut Frame<'_>,
+    font: (Font, f32),
+    at: (f32, f32),
+    (chars, col): (&[char], usize),
+    color: Color,
+    clip: Rect,
+) -> usize {
+    draw_grid_unit(frame, font, at, &chars[col..], false, color, clip)
+}
+
+/// 绘制 `chars` 开头的一个单位：emoji 序列、需要整形的一段文字（`whole` 为假时只画其中第一个
+/// 字形簇）或单个字符，返回绘制的字符数（至少为 1）。
+fn draw_grid_unit(
+    frame: &mut Frame<'_>,
+    (font, cell): (Font, f32),
+    (x, baseline): (f32, f32),
+    chars: &[char],
+    whole: bool,
+    color: Color,
+    clip: Rect,
+) -> usize {
+    let c = chars[0];
+    let next = chars.get(1).copied();
     if !next.is_some_and(|next| winc_emoji::may_join(c, next)) {
+        let shaped = text::shaping::needs_shaping;
+        if (shaped(c) || next.is_some_and(shaped))
+            && let Some(len) = draw_shaped(
+                frame,
+                (font, cell),
+                (x, baseline),
+                chars,
+                whole,
+                color,
+                clip,
+            )
+        {
+            return len;
+        }
         let cells = text::char_cells(c, 0, 1).max(1);
-        frame.cell_char(font, size, x, baseline, cell, cells, c, color, clip);
+        frame.cell_char(font, (x, baseline), cell, cells, c, color, clip);
         return 1;
     }
-    let len = winc_emoji::sequence_len(chars[col..].iter().copied());
-    let span = text::sequence_cells(chars[col..col + len].iter().copied(), 0, 1).max(1);
-    let unit: String = chars[col..col + len].iter().collect();
-    if len == 1 || !frame.cell_sequence(font, size, x, baseline, cell, span, &unit, color, clip) {
-        frame.cell_char(font, size, x, baseline, cell, span, c, color, clip);
+    let len = winc_emoji::sequence_len(chars.iter().copied());
+    let span = text::sequence_cells(chars[..len].iter().copied(), 0, 1).max(1);
+    let unit: String = chars[..len].iter().collect();
+    if len == 1 || !frame.cell_sequence(font.size, (x, baseline), cell, span, &unit, color, clip) {
+        frame.cell_char(font, (x, baseline), cell, span, c, color, clip);
     }
     len
+}
+
+/// 整形绘制 `chars` 开头需要整形的一段文字（见 [`shaped::draw_shaped_run`]），返回绘制的字符数；
+/// 开头只有一个不需要整形的字符时不绘制，返回 `None`。`whole` 为假时只画第一个字形簇。
+fn draw_shaped(
+    frame: &mut Frame<'_>,
+    font: (Font, f32),
+    at: (f32, f32),
+    chars: &[char],
+    whole: bool,
+    color: Color,
+    clip: Rect,
+) -> Option<usize> {
+    let run = SHAPED_RUN.min(chars.len());
+    let len = 1 + chars[1..run]
+        .iter()
+        .take_while(|&&c| shaped::joins(c))
+        .count();
+    if len == 1 && !text::shaping::needs_shaping(chars[0]) {
+        return None;
+    }
+    let mut buf = [0; SHAPED_RUN * 4];
+    let mut bytes = 0;
+    for &c in &chars[..len] {
+        bytes += c.encode_utf8(&mut buf[bytes..]).len();
+    }
+    let run = std::str::from_utf8(&buf[..bytes]).unwrap_or_default();
+    let more = chars.get(len).is_some_and(|&c| shaped::joins(c));
+    let cells_of = |c| text::char_cells(c, 0, 1);
+    let drawn = shaped::draw_shaped_run(frame, font, at, run, cells_of, (whole, more), color, clip);
+    let count = run[..drawn].chars().count();
+    (count > 0).then_some(count)
 }
 
 /// 返回 `chars` 中各字符在等宽网格上占的格数，制表符按 `tab_width` 计。

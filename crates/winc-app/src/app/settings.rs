@@ -10,6 +10,7 @@ pub(super) mod shortcuts;
 mod stepper;
 mod switches;
 mod transfer;
+mod user_themes;
 mod values;
 
 use stepper::step;
@@ -25,7 +26,7 @@ use super::editor::format::{task_commands, task_commands_mut};
 use super::input::context_menu::{MenuTarget, menu_below, tool_setting as tool_setting_of};
 use super::*;
 use crate::keymap::{self, Os, Stroke};
-use crate::layout::{KeyRows, KeysLayout, Listed, SettingsView};
+use crate::layout::{KeyRows, KeysLayout, Listed, SettingsView, theme_tile};
 
 /// 设置浮层的状态。
 #[derive(Debug, Default)]
@@ -61,7 +62,7 @@ pub struct SettingsState {
     /// 格式化页的语言在打开设置后、后台第一次算出工具选择时按语言表的顺序排列，此后只会增加，
     /// 不会减少，已列出的语言也不换位置；Vim 的冲突键随 Vim 模式和键位表的变化重新算。
     pub listed: Listed,
-    /// 格式化页每一行（格式化工具、修复工具）上显示的内容。
+    /// 格式化页每一行（格式化工具、修复工具）与语言服务器页每种语言一行上显示的内容。
     pub tool_rows: Vec<(Setting, FormatRow)>,
     /// 格式化页各行所用的工具选择，在后台计算。
     pub tool_plans: formatters::ToolPlans,
@@ -102,7 +103,7 @@ pub struct SettingsState {
     /// 出现、消失动画用的快照，动画开头画一次存下来，动画结束就释放。
     pub cache: Option<DialogCache>,
     /// 设置页滚动或拖动期间保存的窗口画面（含遮罩），用于代替逐帧重绘浮层下方的界面。
-    pub scroll_base: Option<winc_render::Snapshot>,
+    pub scroll_base: Option<cpui_render::Capture>,
     /// 最近一次滚动或拖动的时刻；两者都未进行时为 `None`。
     pub scrolled_at: Option<Instant>,
     /// 卡片相对窗口中央的偏移（逻辑像素），拖动标题行时改变；窗口存在期间保留，再次打开时
@@ -114,12 +115,13 @@ pub struct SettingsState {
 #[derive(Debug)]
 pub struct DialogCache {
     /// 浮层底下的整个窗口（主界面，不含浮层）。
-    pub base: winc_render::Snapshot,
+    pub base: cpui_render::Capture,
     /// 画好的卡片：原大、不透明，不含阴影。
-    pub card: winc_render::Snapshot,
+    pub card: cpui_render::Capture,
 }
 
-/// 格式化页中一种语言的一行（格式化工具或修复工具）：右侧显示工具，名称下方显示来源和提醒。
+/// 格式化页中一种语言的一行（格式化工具或修复工具），或语言服务器页中一种语言的一行：右侧显示
+/// 工具，名称下方显示来源和提醒。
 #[derive(Debug, Clone, PartialEq)]
 pub struct FormatRow {
     /// 按钮上显示的文字：工具名（例如「Ruff」）；自己写的命令为「自定义」；
@@ -141,8 +143,8 @@ pub struct FormatRow {
     pub warning: Option<String>,
     /// 没装但知道安装方法的工具，菜单中有「安装方法…」。
     pub install: Vec<String>,
-    /// 能否从列表中移除（菜单中有「移除」）：只有格式化工具一行，且这种语言是用户自己加的
-    /// （或写过命令），不看用户设置时不会列出。
+    /// 能否从列表中移除（菜单中有「移除」）：只有格式化工具和语言服务器的行，且这种语言是用户
+    /// 自己加的（或写过命令），不看用户设置时不会列出。
     pub removable: bool,
 }
 
@@ -157,7 +159,7 @@ impl Listed {
 }
 
 impl SettingsState {
-    /// 返回设置项 `setting`（`FormatCommand` 或 `FixCommand`）那一行上显示的内容。
+    /// 返回设置项 `setting`（`FormatCommand`、`FixCommand` 或 `LspCommand`）那一行上显示的内容。
     pub fn tool_row(&self, setting: Setting) -> Option<&FormatRow> {
         self.tool_rows
             .iter()
@@ -182,7 +184,8 @@ fn font_error(value: &Option<String>) -> Option<String> {
     Some(match (error, spec) {
         (FontError::NotFound, FontSpec::Name(_)) => t!("settings-font-not-installed", name = name),
         (FontError::NotFound, FontSpec::Path(_)) => t!("settings-font-file-not-found", name = name),
-        (FontError::Unsupported, _) => t!("settings-font-unsupported", name = name),
+        // 渲染层以后可能加入新的原因，都按无法使用处理。
+        _ => t!("settings-font-unsupported", name = name),
     })
 }
 
@@ -226,11 +229,12 @@ impl App {
         self.format.formatter.forget_wsl();
         self.settings.tool_plans.restart(self.format_dir());
         self.refresh_format_rows(true);
+        self.reset_lsp_settings();
         self.settings.integration = crate::shell_integration::read();
         self.refresh_changed_settings();
         // 列出字体要读取字体文件，先在后台读好，打开字体菜单时不必等待；「默认 Shell」菜单中的
         // shell 同样在后台检测。
-        std::thread::spawn(winc_render::installed_fonts);
+        std::thread::spawn(cpui_render::installed_fonts);
         self.detect_terminal_shells();
         // 能否找到工具取决于用户 shell 中的 `PATH`，因此在后台获取该环境，取到之后再补上提醒。
         if let Some(proxy) = self.link.proxy.clone() {
@@ -306,7 +310,7 @@ impl App {
         if let Some(&(setting, _)) = reset {
             return Some(SettingsPart::Reset(setting));
         }
-        match layout.part_at(x, y)? {
+        match layout.part_at(x, y, &self.themes)? {
             // 版本号和链接只有文字那一块可点，与悬停底色一致。
             part @ (SettingsPart::Copy(setting) | SettingsPart::Link(setting)) => {
                 let area = self.settings_value_area(&layout, setting)?;
@@ -327,8 +331,9 @@ impl App {
     ) -> Option<Rect> {
         let row = layout.row(setting)?;
         let measure = |text: &str| {
-            (self.frame.renderer.as_ref())
-                .map_or(0.0, |r| r.measure(FontKind::Ui, self.fonts.ui, text))
+            (self.frame.renderer.as_ref()).map_or(0.0, |r| {
+                r.font_system().measure(Font::ui(self.fonts.ui), text)
+            })
         };
         Some(if setting == Setting::Version {
             let text_w = measure(&crate::layout::version_line());
@@ -399,7 +404,10 @@ impl App {
             return;
         };
         if let Err(e) = crate::system::open_url(&url) {
-            self.flash(t!("settings-link-open-failed", error = e.to_string()));
+            self.notify(
+                NoticeKind::Error,
+                t!("settings-link-open-failed", error = e.to_string()),
+            );
         }
     }
 
@@ -411,7 +419,7 @@ impl App {
         let size = self.fonts.ui_small;
         let renderer = self.frame.renderer.as_ref();
         self.settings_layout_with(&mut |text: &str| {
-            renderer.map_or(0.0, |r| r.measure(FontKind::Ui, size, text))
+            renderer.map_or(0.0, |r| r.font_system().measure(Font::ui(size), text))
         })
     }
 
@@ -430,11 +438,13 @@ impl App {
                 .terminal
                 .share(self.terminal_enabled()),
             git: self.motion.module_fx.git.share(self.git_enabled()),
+            remote: self.motion.module_fx.remote.share(self.remote_enabled()),
+            lsp: self.motion.module_fx.lsp.share(self.lsp_enabled()),
             editing: self.settings.editing.as_ref().map(|(s, _)| *s),
             scroll: self.settings.scroll,
             offset: self.settings.offset,
         };
-        SettingsLayout::compute(self.layout.window, &view, measure)
+        SettingsLayout::compute(self.layout.window, &view, &self.themes, measure)
     }
 
     /// 是否在显示搜索结果：分类栏顶部的搜索框不为空白。
@@ -447,6 +457,8 @@ impl App {
         crate::layout::Modules {
             git: self.git_enabled(),
             terminal: self.terminal_enabled(),
+            remote: self.remote_enabled(),
+            lsp: self.lsp_enabled(),
         }
     }
 
@@ -659,16 +671,22 @@ impl App {
     }
 
     /// 滚动设置页，使选中的设置项进入可见范围。
-    fn settings_scroll_into_view(&mut self) {
+    pub(in crate::app) fn settings_scroll_into_view(&mut self) {
         let layout = self.settings_layout();
         let Some(row) = layout.row(self.settings.selected) else {
             return;
         };
+        let rect = if row.setting.control() == SettingControl::ThemeList {
+            let dark = row.setting == Setting::DarkTheme;
+            theme_tile(row.control, self.theme_slot(dark))
+        } else {
+            row.row
+        };
 
         // 行的位置已减去滚动量，先换算回内容坐标再比较；上方多露出 `SETTINGS_GROUP_GAP`，
         // 使分组的上沿可见。
-        let top = row.row.y - layout.body.y + self.settings.scroll - SETTINGS_GROUP_GAP;
-        let bottom = row.row.bottom() - layout.body.y + self.settings.scroll;
+        let top = rect.y - layout.body.y + self.settings.scroll - SETTINGS_GROUP_GAP;
+        let bottom = rect.bottom() - layout.body.y + self.settings.scroll;
 
         let scroll = scroll_to_show(self.settings.scroll, top, bottom, layout.body.h);
         self.settings.scroll = scroll.clamp(0.0, layout.max_scroll());
@@ -706,11 +724,12 @@ impl App {
                 let current = self.theme_slot(dark);
                 // 到两端后停止，不绕回。
                 let next = if forward {
-                    (current + 1).min(crate::theme::themes(dark).len() - 1)
+                    (current + 1).min(self.themes.list(dark).len() - 1)
                 } else {
                     current.saturating_sub(1)
                 };
                 self.set_named_theme(dark, next);
+                self.settings_scroll_into_view();
             }
             SettingControl::Themes => {
                 let current = THEME_CHOICES
@@ -823,6 +842,9 @@ impl App {
 
         let current = match tool_setting(setting) {
             Some((task, id)) => task_commands(&self.config, task).get(id).cloned(),
+            None if let Setting::LspCommand(id) = setting => {
+                self.config.lsp_commands.get(id).cloned()
+            }
             None if setting == Setting::TerminalShell => self.config.terminal_shell.clone(),
             None if setting == Setting::GitPath => self.config.git_path.clone(),
             None if setting == Setting::LatexPath => self.config.latex_path.clone(),
@@ -946,6 +968,7 @@ impl App {
 
         match tool_setting(setting) {
             Some((task, id)) => self.settings_commit_command(task, id, value),
+            None if let Setting::LspCommand(id) = setting => self.settings_commit_lsp(id, value),
             None if setting == Setting::TerminalShell => {
                 self.settings.editing = None;
                 self.settings.editing_original = None;
@@ -1165,12 +1188,11 @@ impl App {
     ///
     /// 外观固定为另一种时切过去，选中后立刻生效；跟随系统时只换该外观的主题，当前不是那种外观时
     /// 在状态栏说明它何时生效。
-    ///
-    /// # Panics
-    ///
-    /// `index` 超出该外观主题列表的范围时 panic。
     pub(super) fn set_named_theme(&mut self, dark: bool, index: usize) {
-        let id = crate::theme::themes(dark)[index].id.to_owned();
+        let Some(entry) = self.themes.list(dark).get(index) else {
+            return;
+        };
+        let id = entry.id.to_string();
         if dark {
             self.config.dark_theme = Some(id);
         } else {
@@ -1298,16 +1320,17 @@ impl App {
         self.request_redraw();
     }
 
+    /// 设置分栏时预览所在的一侧，并更新布局及配置文件。
+    pub(in crate::app) fn set_split_preview_position(&mut self, left: bool) {
+        self.config.split_preview_left = Some(left);
+        self.relayout();
+        self.save_config();
+        self.request_redraw();
+    }
+
     /// 设置终端面板的位置：`right` 为编辑区右侧，否则为下方。
     pub(in crate::app) fn set_terminal_position(&mut self, right: bool) {
-        if self.terminal.dual {
-            self.terminal.dual = false;
-            self.config.terminal_right = Some(right);
-            self.terminal.motion = None;
-            self.save_config();
-            self.relayout();
-            self.request_redraw();
-        } else if right != self.terminal_right() {
+        if right != self.terminal_right() {
             self.toggle_terminal_position();
         }
     }
@@ -1376,6 +1399,29 @@ impl App {
                 t!("settings-config-write-failed", error = e.to_string()),
             ),
         }
+    }
+
+    /// 设置竖向或横向括号对引导线的显示方式。
+    pub(in crate::app) fn set_bracket_guides(
+        &mut self,
+        setting: Setting,
+        choice: winc_config::BracketGuides,
+    ) {
+        match setting {
+            Setting::BracketGuides => self.config.bracket_pair_guides = Some(choice),
+            Setting::BracketGuidesHorizontal => {
+                self.config.bracket_pair_guides_horizontal = Some(choice)
+            }
+            _ => return,
+        }
+        // 大文件不解析括号对：在此文档中打开引导线时说明原因。
+        if self.bracket_pair_guides() != winc_config::BracketGuides::Off
+            && self.editor.active().is_some_and(|doc| doc.is_large())
+        {
+            self.flash(t!("editor-bracket-guides-large"));
+        }
+        self.save_config();
+        self.request_redraw();
     }
 
     /// 设置光标移动的动画方式，并写回配置。
