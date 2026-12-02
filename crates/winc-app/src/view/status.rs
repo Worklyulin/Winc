@@ -345,7 +345,7 @@ pub(in crate::view) fn update_tooltip(app: &App) -> Option<String> {
 pub(super) fn draw_status(app: &mut App, frame: &mut Frame<'_>) {
     let p = app.palette;
     let bar = app.layout.status;
-    frame.rect(bar, p.frame_bg);
+    frame.rect(bar, super::workspace_color(app, p.frame_bg));
     // Vim 模式的命令行与查找占用整行。
     if app.vim_prompt_open() {
         draw_command_line(app, frame);
@@ -383,9 +383,30 @@ pub(super) fn draw_status(app: &mut App, frame: &mut Frame<'_>) {
     let share = app.motion.module_fx.terminal.share(enabled);
     let opacity = app.motion.module_fx.terminal.opacity(enabled);
     if share > 0.0 {
+        let item = StatusItem::TerminalRight;
+        let (pill, center) = icon_slot(bar, &mut right, BOX_INK, share);
+        let open = if app.terminal.dual {
+            app.terminal.open && app.terminal.dual_right_open
+        } else {
+            app.terminal.open && app.terminal_right()
+        };
+        let hovered = enabled && app.pointer.hover == Hover::Status(item);
+        frame.with_opacity(opacity, |frame| {
+            draw_button(frame, p, pill, bar, hovered, false)
+        });
+        let color = if open || hovered {
+            p.text
+        } else {
+            p.text_muted
+        };
+        icons::panel(frame, center, true, color.alpha(opacity), bar);
+        if enabled {
+            status_hits.push((pill, item));
+        }
+
         let item = StatusItem::Terminal;
         let (pill, center) = icon_slot(bar, &mut right, BOX_INK, share);
-        let open = app.terminal.open;
+        let open = app.terminal.open && (!app.terminal.dual || app.terminal.dual_bottom_open);
         let hovered = enabled && app.pointer.hover == Hover::Status(item);
         frame.with_opacity(opacity, |frame| {
             draw_button(frame, p, pill, bar, hovered, false);

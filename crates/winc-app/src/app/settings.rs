@@ -1300,7 +1300,14 @@ impl App {
 
     /// 设置终端面板的位置：`right` 为编辑区右侧，否则为下方。
     pub(in crate::app) fn set_terminal_position(&mut self, right: bool) {
-        if right != self.terminal_right() {
+        if self.terminal.dual {
+            self.terminal.dual = false;
+            self.config.terminal_right = Some(right);
+            self.terminal.motion = None;
+            self.save_config();
+            self.relayout();
+            self.request_redraw();
+        } else if right != self.terminal_right() {
             self.toggle_terminal_position();
         }
     }

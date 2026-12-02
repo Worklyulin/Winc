@@ -63,11 +63,28 @@ use workspace::top_bar::{draw_top_bar, draw_window_controls};
 pub(crate) fn base(app: &App) -> [(Rect, Color); 3] {
     let (l, p) = (&app.layout, app.palette);
     [
-        (l.sidebar, p.sidebar_bg),
-        (l.top_bar, p.editor_bg),
+        (l.sidebar, workspace_color(app, p.sidebar_bg)),
+        (l.top_bar, workspace_color(app, p.editor_bg)),
         // 拆分后编辑区只是前台窗格的那一块：底色铺满整个卡片。
         (app.panes.card.unwrap_or(l.editor), p.editor_bg),
     ]
+}
+
+/// 将工作区颜色轻轻叠到界面背景上，保留主题文字的可读性。用于顶栏、侧栏、终端标签栏和状态栏，
+/// 让同一工作区的标记在窗口不同区域都能辨认。
+pub(crate) fn workspace_color(app: &App, background: Color) -> Color {
+    let Some(index) = app
+        .editor
+        .root()
+        .and_then(|root| app.state.workspace_color(root))
+    else {
+        return background;
+    };
+    mix(
+        app.palette.badges[index].0,
+        background,
+        if app.palette.dark { 0.20 } else { 0.13 },
+    )
 }
 
 /// 绘制编辑区；差异和日志的点击区域裁剪在编辑区内，包括终端最大化后的零宽、零高区域。

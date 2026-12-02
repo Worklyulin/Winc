@@ -134,6 +134,8 @@ pub struct State {
     /// 目录进入这一段时选一个其他目录未使用的颜色，之后保持不变，使项目名旁和最近项目菜单中
     /// 始终显示同一种颜色。
     badges: Vec<(PathBuf, usize)>,
+    /// 工作区的窗口颜色，按目录（包括远端虚拟路径）分别保存。
+    workspace_colors: BTreeMap<PathBuf, usize>,
     /// 用户对项目自带格式化工具（位于 `node_modules/.bin` 等目录）的确认结果，最近的在前。
     ///
     /// 每项为（工具所在目录，是否运行该目录中的程序）；`false` 表示改用系统安装的程序。
@@ -251,6 +253,14 @@ pub struct TerminalSession {
     pub width: f32,
     /// 面板是否最大化（铺满编辑区）。
     pub maximized: bool,
+    /// 同时显示底部和右侧终端面板。
+    pub dual: bool,
+    /// 双区域模式下底部是否展开。
+    pub dual_bottom_open: bool,
+    /// 双区域模式下右侧是否展开。
+    pub dual_right_open: bool,
+    /// 没有底部组时第一组是否属于右侧。
+    pub dual_first_right: bool,
     /// 终端各栏，按存储顺序；各栏的 shell 在 `tabs` 中依次接在一起。单个面板栏时为空。
     pub groups: Vec<TerminalGroup>,
 }
@@ -463,6 +473,19 @@ impl State {
                     height: number("height").unwrap_or(0.0) as f32,
                     width: number("width").unwrap_or(0.0) as f32,
                     maximized: t.get("maximized").and_then(Json::as_bool).unwrap_or(false),
+                    dual: t.get("dual").and_then(Json::as_bool).unwrap_or(false),
+                    dual_bottom_open: t
+                        .get("dualBottomOpen")
+                        .and_then(Json::as_bool)
+                        .unwrap_or_else(|| t.get("dual").and_then(Json::as_bool) == Some(true)),
+                    dual_right_open: t
+                        .get("dualRightOpen")
+                        .and_then(Json::as_bool)
+                        .unwrap_or_else(|| t.get("dual").and_then(Json::as_bool) == Some(true)),
+                    dual_first_right: t
+                        .get("dualFirstRight")
+                        .and_then(Json::as_bool)
+                        .unwrap_or(false),
                     groups,
                 })
             });
@@ -512,6 +535,24 @@ impl State {
                     .filter_map(|(path, color)| {
                         let color = color.as_number().filter(|n| n.fract() == 0.0)?;
                         Some((PathBuf::from(path), color as usize))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let workspace_colors = root
+            .get("workspaceColors")
+            .and_then(Json::as_object)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|(path, color)| {
+                        let n = color.as_number()?;
+                        (n.fract() == 0.0
+                            && n >= 0.0
+                            && n < BADGE_COLORS as f64
+                            && !path.is_empty())
+                        .then(|| (PathBuf::from(path), n as usize))
                     })
                     .collect()
             })
@@ -579,6 +620,7 @@ impl State {
             recent,
             recent_files,
             badges,
+            workspace_colors,
             tool_choices,
             approved_commands,
             trusted_repos,
@@ -841,6 +883,15 @@ impl State {
             fields.push(("window", window_json(frame)));
         }
 
+        if !self.workspace_colors.is_empty() {
+            let colors = self.workspace_colors.iter().map(|(folder, color)| {
+                (
+                    folder.to_string_lossy().into_owned(),
+                    Json::Number(*color as f64),
+                )
+            });
+            fields.push(("workspaceColors", Json::object(colors)));
+        }
         let badges = self.badges.iter().map(|(folder, color)| {
             let folder = folder.to_string_lossy().into_owned();
             (folder, Json::Number(*color as f64))
@@ -895,6 +946,14 @@ impl State {
                 // 没有最大化时不写。
                 if t.maximized {
                     fields.push(("maximized", Json::Bool(true)));
+                }
+                if t.dual {
+                    fields.push(("dual", Json::Bool(true)));
+                    fields.push(("dualBottomOpen", Json::Bool(t.dual_bottom_open)));
+                    fields.push(("dualRightOpen", Json::Bool(t.dual_right_open)));
+                    if t.dual_first_right {
+                        fields.push(("dualFirstRight", Json::Bool(true)));
+                    }
                 }
                 // 都没起名字时不写。
                 if t.names.iter().any(|n| !n.is_empty()) {
@@ -1153,8 +1212,25 @@ impl State {
         self.trusted_repos.truncate(MAX_TOOL_CHOICES);
     }
 
-    /// 返回目录 `folder` 的徽章颜色（值在 `0..BADGE_COLORS` 之内）；不在最近列表的前
-    /// [`BADGE_COLORS`] 个中时按名字计算一个。
+    /// 返回用户为该工作区选择的颜色；未设置时保持主题原色。
+    pub fn workspace_color(&self, folder: &Path) -> Option<usize> {
+        self.workspace_colors.get(folder).copied()
+    }
+
+    /// 设置或清除工作区颜色。无效的颜色序号不会更改状态。
+    pub fn set_workspace_color(&mut self, folder: &Path, color: Option<usize>) {
+        match color {
+            Some(color) if color < BADGE_COLORS => {
+                self.workspace_colors.insert(folder.to_path_buf(), color);
+            }
+            None => {
+                self.workspace_colors.remove(folder);
+            }
+            _ => {}
+        }
+    }
+
+    /// 返回目录的徽章颜色；不在最近列表的前几项时按名字计算。
     pub fn badge_color(&self, folder: &Path) -> usize {
         self.badges
             .iter()

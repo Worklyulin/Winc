@@ -100,6 +100,7 @@ impl App {
         let mut client = vec![
             l.sidebar_button,
             l.terminal_divider,
+            l.terminal_secondary_divider,
             l.split_divider,
             l.search,
             self.hits.project,
@@ -559,7 +560,7 @@ impl App {
             return Target::Status(item);
         }
         // 终端面板位于右侧时，其标签栏和分隔间距位于顶栏所在的行，需要先于「按下拖动窗口」判断。
-        if l.terminal_divider.contains(x, y) {
+        if l.terminal_divider.contains(x, y) || l.terminal_secondary_divider.contains(x, y) {
             return Target::TerminalDivider;
         }
         if l.split_divider.contains(x, y) {
@@ -1145,7 +1146,12 @@ impl App {
             || self.pointer.hover == Hover::TerminalDivider
         {
             // 面板位于下方时上下拖动，位于右侧时左右拖动。
-            if self.terminal_right() {
+            let right = match self.pointer.drag {
+                Drag::TerminalDivider { right, .. } => right,
+                _ if self.terminal.dual => self.layout.terminal_secondary_divider.contains(x, y),
+                _ => self.terminal_right(),
+            };
+            if right {
                 CursorIcon::ColResize
             } else {
                 CursorIcon::RowResize

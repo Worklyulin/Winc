@@ -78,7 +78,9 @@ impl App {
                 none,
             )
         } else if setting == Setting::TerminalPosition {
-            let text = if self.terminal_right() {
+            let text = if self.terminal.dual {
+                t!("settings-terminal-position-both")
+            } else if self.terminal_right() {
                 t!("settings-terminal-position-right")
             } else {
                 t!("settings-terminal-position-bottom")

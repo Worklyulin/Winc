@@ -103,6 +103,8 @@ pub enum MenuButton {
 pub enum MenuCommand {
     NewFile,
     NewFolder,
+    /// 设置或清除当前工作区的窗口颜色。
+    WorkspaceColor(Option<usize>),
     /// 把一个目录加为窗口的附加目录。
     AddFolder,
     /// 从窗口中移除附加的目录，不改动磁盘上的内容。
@@ -306,6 +308,8 @@ pub enum MenuCommand {
     TextWidth(usize),
     /// 设置中终端「位置」菜单的一项：`true` 为右侧，`false` 为底部。
     TerminalPosition(bool),
+    /// 底部和右侧同时显示终端。
+    TerminalPositionBoth,
     /// 设置中终端「标签位置」菜单的一项：`true` 为右侧，`false` 为顶部。
     TerminalTabPosition(bool),
     /// 设置中「Meta 键」菜单的一项，参数为
@@ -612,6 +616,19 @@ impl MenuCommand {
                 let rest = title.split_once(['：', ':']).map(|(_, rest)| rest);
                 rest.map_or(title, str::trim_start)
             }
+            MenuCommand::WorkspaceColor(color) => match color {
+                None => t!("workspace-color-none"),
+                Some(0) => t!("workspace-color-red"),
+                Some(1) => t!("workspace-color-orange"),
+                Some(2) => t!("workspace-color-yellow"),
+                Some(3) => t!("workspace-color-green"),
+                Some(4) => t!("workspace-color-teal"),
+                Some(5) => t!("workspace-color-blue"),
+                Some(6) => t!("workspace-color-indigo"),
+                Some(7) => t!("workspace-color-purple"),
+                Some(8) => t!("workspace-color-pink"),
+                Some(_) => t!("workspace-color-gray"),
+            },
             MenuCommand::NewFile => t!("menu-new-file"),
             MenuCommand::NewFolder => t!("menu-new-folder"),
             MenuCommand::AddFolder => t!("cmd-add-folder"),
@@ -673,6 +690,7 @@ impl MenuCommand {
             | MenuCommand::OpenRecentInNewWindow(_) => "",
             MenuCommand::DefaultShell(None) => t!("settings-terminal-shell-default"),
             MenuCommand::DefaultShellCustom => t!("settings-terminal-shell-custom"),
+            MenuCommand::TerminalPositionBoth => t!("settings-terminal-position-both"),
             MenuCommand::TerminalPosition(false) => t!("settings-terminal-position-bottom"),
             MenuCommand::TerminalPosition(true) => t!("settings-terminal-position-right"),
             MenuCommand::TerminalTabPosition(false) => t!("settings-terminal-tab-position-top"),

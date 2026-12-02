@@ -238,3 +238,16 @@ menu-shortcut-reset = 恢复默认
 
 menu-hex-copy-text = 按文字复制
 menu-hex-go-to = 转到偏移…
+
+workspace-color-menu = 工作区颜色
+workspace-color-none = 使用主题颜色
+workspace-color-red = 红色
+workspace-color-orange = 橙色
+workspace-color-yellow = 黄色
+workspace-color-green = 绿色
+workspace-color-teal = 青色
+workspace-color-blue = 蓝色
+workspace-color-indigo = 靛蓝
+workspace-color-purple = 紫色
+workspace-color-pink = 粉色
+workspace-color-gray = 灰色

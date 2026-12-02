@@ -170,6 +170,13 @@ pub(crate) struct PanelMotion {
 pub(crate) struct TerminalPanel {
     /// 面板开着。
     pub open: bool,
+    /// 底部和右侧同时显示不同的终端栏。
+    pub dual: bool,
+    /// 双区域各自是否展开；收起时保留终端会话。
+    pub dual_bottom_open: bool,
+    pub dual_right_open: bool,
+    /// 没有底部终端组时，第一组也属于右侧。
+    pub dual_first_right: bool,
     /// 面板在编辑区下面时的高度（逻辑像素，含标签栏）；0 表示还没打开过，用默认值。
     pub height: f32,
     /// 面板在编辑区右边时的宽度（逻辑像素）；0 表示还没拖过，用默认值。
@@ -518,6 +525,26 @@ impl App {
     /// ⌃\`：面板关着时打开并把焦点放进去；开着、焦点在里面时收起，焦点回编辑区；开着但焦点在
     /// 面板外时把焦点放进去。
     pub(super) fn toggle_terminal(&mut self) {
+        if self.terminal.dual {
+            if !self.terminal.open {
+                self.open_dual_terminal(false);
+            } else if self.focus.in_terminal() && !self.terminal_in_editor() {
+                self.toggle_dual_terminal(self.terminal_right());
+            } else {
+                let group = self
+                    .terminal
+                    .panel_groups()
+                    .find(|&at| self.terminal.group_shown(at));
+                if let Some(group) = group {
+                    self.focus_terminal_group(group);
+                }
+                self.focus = Focus::Terminal;
+            }
+            self.reset_blink();
+            self.relayout();
+            self.request_redraw();
+            return;
+        }
         let in_terminal = self.focus.in_terminal();
         if !self.terminal.open {
             self.open_terminal_panel();
@@ -569,6 +596,10 @@ impl App {
         t.groups.clear();
         t.group_at = 0;
         t.panel_at = 0;
+        t.dual = false;
+        t.dual_bottom_open = false;
+        t.dual_right_open = false;
+        t.dual_first_right = false;
         t.drag_opened = false;
         t.want_groups.clear();
         t.want.clear();
@@ -703,7 +734,154 @@ impl App {
 
     /// 是否把面板放在编辑区右边（`terminal.position` 为 `"right"`）。
     pub(crate) fn terminal_right(&self) -> bool {
+        if self.terminal.dual && !self.terminal_in_editor() {
+            return self.terminal.dual_group_right(self.terminal.group_at);
+        }
         self.config.terminal_right == Some(true)
+    }
+
+    /// 在底部和右侧各显示一组终端；需要时为第二组启动一个新 shell。
+    pub(in crate::app) fn set_terminal_dual(&mut self) {
+        if self.terminal.dual {
+            if !self.terminal.dual_bottom_open {
+                self.open_dual_terminal(false);
+            }
+            if !self.terminal.dual_right_open {
+                self.open_dual_terminal(true);
+            }
+            return;
+        }
+        let existing_right = self.config.terminal_right == Some(true)
+            && (self.terminal.panel_tab_count() > 0 || !self.terminal.want.is_empty());
+        self.terminal.dual = true;
+        self.terminal.dual_bottom_open = true;
+        self.terminal.dual_right_open = true;
+        self.terminal.dual_first_right = false;
+        self.terminal.maximized = false;
+        self.terminal.grow = None;
+        if existing_right {
+            self.terminal.dual_first_right = true;
+            self.terminal.dual_bottom_open = false;
+            self.open_dual_terminal(false);
+            return;
+        }
+        if !self.terminal.open {
+            self.open_terminal_panel();
+        }
+        if self.terminal.panel_groups().count() < 2 {
+            let group = self.terminal.group_at;
+            self.terminal
+                .want_groups
+                .resize(self.terminal.want.len(), group);
+            let at = self.terminal.group_count();
+            self.terminal.insert_group(at);
+            self.rotate_terminal_group(at);
+            self.new_terminal_tab();
+        }
+        self.terminal.motion = None;
+        self.relayout();
+        self.request_redraw();
+    }
+
+    /// 打开指定区域：已收起的 shell 原样恢复；没有 shell 时在该区域新建。
+    pub(in crate::app) fn open_dual_terminal(&mut self, right: bool) {
+        if !self.terminal.dual {
+            return;
+        }
+        if right {
+            self.terminal.dual_right_open = true;
+        } else {
+            self.terminal.dual_bottom_open = true;
+        }
+        if !self.terminal.open {
+            self.set_terminal_open(true);
+        }
+        let t = &self.terminal;
+        let existing = t.panel_groups().find(|&at| {
+            t.dual_group_right(at) == right
+                && (!t.group_tabs(at).is_empty()
+                    || t.want
+                        .iter()
+                        .enumerate()
+                        .any(|(i, _)| t.want_groups.get(i).copied().unwrap_or(t.group_at) == at))
+        });
+        let mut create = false;
+        let at = if let Some(at) = existing {
+            at
+        } else {
+            create = true;
+            let empty = self.terminal.panel_tab_count() == 0
+                && self.terminal.want.is_empty()
+                && self.terminal.groups.is_empty();
+            if empty {
+                self.terminal.dual_first_right = right;
+                0
+            } else if right {
+                let at = self.terminal.group_count();
+                self.terminal.insert_group(at);
+                at
+            } else {
+                let at = self.terminal.panel_groups().next().unwrap_or(0);
+                self.terminal.insert_group(at);
+                self.terminal.dual_first_right = false;
+                at
+            }
+        };
+        self.focus_terminal_group(at);
+        self.focus = Focus::Terminal;
+        if create {
+            self.new_terminal_tab();
+        }
+        self.terminal.motion = None;
+        self.relayout();
+        self.request_redraw();
+    }
+
+    /// 双区域开关独立工作，隐藏不关闭其中的 shell。
+    pub(in crate::app) fn toggle_dual_terminal(&mut self, right: bool) {
+        if !self.terminal.dual {
+            if right && self.config.terminal_right == Some(true) {
+                self.click_terminal_button();
+            } else {
+                self.set_terminal_dual();
+            }
+            return;
+        }
+        let visible = self.terminal.open
+            && if right {
+                self.terminal.dual_right_open
+            } else {
+                self.terminal.dual_bottom_open
+            };
+        if !visible {
+            self.open_dual_terminal(right);
+            return;
+        }
+        if right {
+            self.terminal.dual_right_open = false;
+        } else {
+            self.terminal.dual_bottom_open = false;
+        }
+        if self.focus.in_terminal()
+            && !self.terminal_in_editor()
+            && self.terminal.dual_group_right(self.terminal.group_at) == right
+        {
+            let next = self
+                .terminal
+                .panel_groups()
+                .find(|&at| self.terminal.group_shown(at));
+            if let Some(at) = next {
+                self.focus_terminal_group(at);
+            } else {
+                self.focus = Focus::Editor;
+            }
+        }
+        if !self.terminal.dual_bottom_open && !self.terminal.dual_right_open {
+            self.set_terminal_open(false);
+        }
+        self.terminal.motion = None;
+        self.relayout();
+        self.request_redraw();
     }
 
     fn panel_clock(&mut self, duration: Duration) -> Option<Clock> {
@@ -748,6 +926,10 @@ impl App {
     /// 状态栏上的终端按钮、标签栏右端的收起按钮和 ⌘J：面板开着就收起，保存就打开（没有标签时
     /// 开一个）。与焦点位置无关，收起时焦点在面板外的留在原处。
     pub(super) fn click_terminal_button(&mut self) {
+        if self.terminal.dual {
+            self.toggle_dual_terminal(false);
+            return;
+        }
         if self.terminal.open {
             self.set_terminal_open(false);
         } else {
@@ -782,6 +964,9 @@ impl App {
     /// 大小逐渐变化，shell 逐帧重排，与拖动分隔条时相同；面板保存时打开并直接最大化。最大化后
     /// 编辑区看不见，焦点放进面板。
     pub(super) fn toggle_terminal_maximized(&mut self) {
+        if self.terminal.dual {
+            return;
+        }
         if !self.terminal.open {
             self.terminal.maximized = true;
             self.open_terminal_panel();
@@ -819,7 +1004,12 @@ impl App {
     /// 开着时先在原来的位置收起，
     /// 再从新位置出来。
     pub(super) fn toggle_terminal_position(&mut self) {
-        self.config.terminal_right = Some(!self.terminal_right());
+        if self.terminal.dual {
+            self.terminal.dual = false;
+            self.config.terminal_right = Some(false);
+        } else {
+            self.config.terminal_right = Some(!self.terminal_right());
+        }
         self.save_config();
         if self.terminal.open {
             self.terminal.motion = self.panel_clock(MOVE_ANIMATION).map(|clock| PanelMotion {
@@ -997,6 +1187,24 @@ impl App {
             .iter()
             .enumerate()
             .any(|(i, _)| t.want_groups.get(i).copied().unwrap_or(t.group_at) == t.group_at);
+        if gone && !waiting_here && editor.is_none() && t.dual {
+            let right = t.dual_group_right(t.group_at);
+            let remaining = t.panel_groups().any(|at| {
+                t.dual_group_right(at) == right
+                    && (!t.group_tabs(at).is_empty()
+                        || t.want.iter().enumerate().any(|(i, _)| {
+                            t.want_groups.get(i).copied().unwrap_or(t.group_at) == at
+                        }))
+            });
+            if !remaining {
+                if right {
+                    t.dual_right_open = false;
+                } else {
+                    t.dual_bottom_open = false;
+                    t.dual_first_right = true;
+                }
+            }
+        }
         if gone
             && !waiting_here
             && let Some(document) = editor
@@ -1013,6 +1221,9 @@ impl App {
         } else {
             // 这一栏的最后一个关了：去掉这一栏，改用相邻的一栏。
             self.tidy_terminal_groups();
+        }
+        if self.terminal.dual && !self.terminal.dual_bottom_open && !self.terminal.dual_right_open {
+            self.set_terminal_open(false);
         }
         self.terminal_activated();
         self.relayout();
@@ -1143,15 +1354,10 @@ impl App {
             && self.terminal.group_shown(self.terminal.group_at);
         let t = &mut self.terminal;
         let shown = t.group_shown(t.group_at);
+        let visible: Vec<bool> = (0..t.group_count()).map(|at| t.group_shown(at)).collect();
         if let Some(client) = &t.client {
             for (at, group) in t.groups.iter_mut().enumerate() {
-                if at == t.group_at
-                    || !(if group.editor.is_some() {
-                        group.shown
-                    } else {
-                        t.open
-                    })
-                {
+                if at == t.group_at || !visible[at] {
                     continue;
                 }
                 if let Some(tab) = group.tabs.get_mut(group.active) {

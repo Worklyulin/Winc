@@ -60,6 +60,11 @@ impl State {
         {
             *path = to.to_path_buf();
         }
+        if let Some(color) = self.workspace_colors.remove(from) {
+            self.workspace_colors
+                .entry(to.to_path_buf())
+                .or_insert(color);
+        }
         if self.last.as_deref() == Some(from) {
             self.last = Some(to.to_path_buf());
         }

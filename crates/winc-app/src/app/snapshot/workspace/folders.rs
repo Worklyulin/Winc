@@ -441,3 +441,25 @@ fn added_folders_come_back_when_the_last_folder_is_restored_at_launch() {
     let _ = std::fs::remove_dir_all(&main);
     let _ = std::fs::remove_dir_all(&other);
 }
+
+#[test]
+fn workspace_color_menu_applies_and_resets_the_current_folder() {
+    let main = winc_config::files::canonicalize(sample_folder("color-menu")).unwrap();
+    let mut app = app_with(&main.join("short.rs"), false);
+    paint(&mut app);
+    let original = crate::view::base(&app)[1].1;
+    app.open_context_menu(MenuTarget::Project, (10.0, 10.0));
+    let menu = app.overlays.context_menu.as_ref().unwrap();
+    assert!(menu.entries.iter().any(|entry| matches!(entry,
+        MenuEntry::Submenu(_, children) if children.iter().any(|child|
+            matches!(child, MenuEntry::Item(MenuCommand::WorkspaceColor(Some(3)), true)))
+    )));
+    app.run_menu_command(MenuCommand::WorkspaceColor(Some(3)));
+    assert_eq!(app.state.workspace_color(&main), Some(3));
+    assert_ne!(crate::view::base(&app)[1].1, original);
+    app.open_context_menu(MenuTarget::Project, (10.0, 10.0));
+    assert!(app.menu_checked(MenuCommand::WorkspaceColor(Some(3))));
+    app.run_menu_command(MenuCommand::WorkspaceColor(None));
+    assert_eq!(app.state.workspace_color(&main), None);
+    assert_eq!(crate::view::base(&app)[1].1, original);
+}

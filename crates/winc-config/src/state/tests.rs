@@ -107,6 +107,10 @@ fn sample() -> State {
                     height: 320.0,
                     width: 0.0,
                     maximized: true,
+                    dual: true,
+                    dual_bottom_open: true,
+                    dual_right_open: true,
+                    dual_first_right: false,
                     groups: vec![
                         TerminalGroup {
                             tabs: 1,
@@ -216,6 +220,7 @@ fn sample() -> State {
             maximized: true,
         }),
         badges: Vec::new(),
+        workspace_colors: BTreeMap::new(),
         tool_choices: vec![(PathBuf::from("/a/项目"), true)],
         approved_commands: vec![(PathBuf::from("/a/项目/.winc"), "rustfmt \"$FILE\"".into())],
         trusted_repos: vec![(PathBuf::from("/a/项目"), u64::MAX - 1)],
@@ -791,4 +796,40 @@ fn commit_messages_keep_the_newest_without_repeats() {
         state.commit_messages.iter().filter(|m| *m == "m10").count(),
         1
     );
+}
+
+#[test]
+fn workspace_colors_are_independent_validated_and_persisted() {
+    let mut state = State::default();
+    let local = Path::new("/projects/local");
+    let remote = Path::new("/__winc_remote__/server/projects/local");
+    state.set_workspace_color(local, Some(2));
+    state.set_workspace_color(remote, Some(7));
+    state.set_workspace_color(local, Some(BADGE_COLORS));
+    let mut restored = State::parse(&state.to_json());
+    assert_eq!(restored.workspace_color(local), Some(2));
+    assert_eq!(restored.workspace_color(remote), Some(7));
+    restored.set_workspace_color(local, None);
+    assert_eq!(restored.workspace_color(local), None);
+    assert_eq!(restored.workspace_color(remote), Some(7));
+    assert_eq!(
+        State::parse(r#"{"workspaceColors":{"/bad":-1,"/alsoBad":10}}"#)
+            .workspace_color(Path::new("/bad")),
+        None
+    );
+}
+
+#[test]
+fn workspace_colors_follow_renamed_workspaces_without_overwriting_a_destination() {
+    let mut state = State::default();
+    let old = Path::new("/projects/old");
+    let new = Path::new("/projects/new");
+    state.set_workspace_color(old, Some(2));
+    state.rename_folder(old, new);
+    assert_eq!(state.workspace_color(old), None);
+    assert_eq!(state.workspace_color(new), Some(2));
+    state.set_workspace_color(old, Some(3));
+    state.rename_folder(old, new);
+    assert_eq!(state.workspace_color(old), None);
+    assert_eq!(state.workspace_color(new), Some(2));
 }

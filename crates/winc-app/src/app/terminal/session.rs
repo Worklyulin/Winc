@@ -90,6 +90,10 @@ impl App {
             height: t.height,
             width: t.width,
             maximized: t.maximized,
+            dual: t.dual,
+            dual_bottom_open: t.dual && t.dual_bottom_open,
+            dual_right_open: t.dual && t.dual_right_open,
+            dual_first_right: t.dual && t.dual_first_right,
             groups: if groups.len() > 1 || groups.iter().any(|g| g.editor.is_some()) {
                 groups
             } else {
@@ -205,7 +209,21 @@ impl App {
         if session.width > 0.0 {
             t.width = session.width;
         }
-        t.maximized = session.maximized;
+        t.maximized = session.maximized && !session.dual;
+        t.dual = session.dual;
+        t.dual_bottom_open = session.dual_bottom_open;
+        t.dual_right_open = session.dual_right_open;
+        t.dual_first_right = session.dual_first_right;
+        if t.dual {
+            let panels = t.panel_groups().count();
+            // Earlier dual-mode sessions could retain a visible, empty side after its last tab closed.
+            t.dual_bottom_open &= !t.dual_first_right && panels > 0;
+            t.dual_right_open &= if t.dual_first_right {
+                panels > 0
+            } else {
+                panels > 1
+            };
+        }
         let editor_sessions = t.groups.iter().any(|group| group.editor.is_some());
         self.sync_terminal_editor_visibility();
         if session.open {

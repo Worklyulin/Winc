@@ -622,6 +622,7 @@ pub fn terminal_menu(
         Separator,
         Item(TerminalMaximize, true),
         Item(TerminalDock, true),
+        Item(TerminalPositionBoth, true),
         Separator,
         Item(NewTerminal, true),
         Item(SplitTerminal, running),
@@ -806,9 +807,11 @@ pub fn background_menu() -> Vec<MenuEntry> {
 
 /// 返回终端「位置」菜单的菜单项：底部、右侧，当前的选择打勾。
 pub fn terminal_position_menu() -> Vec<MenuEntry> {
-    [false, true]
-        .map(|right| MenuEntry::Item(MenuCommand::TerminalPosition(right), true))
-        .into()
+    vec![
+        MenuEntry::Item(MenuCommand::TerminalPosition(false), true),
+        MenuEntry::Item(MenuCommand::TerminalPosition(true), true),
+        MenuEntry::Item(MenuCommand::TerminalPositionBoth, true),
+    ]
 }
 
 /// 返回终端「标签位置」菜单的菜单项：顶部、右侧，当前的选择打勾。

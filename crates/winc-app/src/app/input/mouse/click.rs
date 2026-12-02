@@ -467,6 +467,9 @@ impl App {
                     HeaderHit::Position => self.toggle_terminal_position(),
                     HeaderHit::Maximize => self.toggle_terminal_maximized(),
                     HeaderHit::Split => self.split_terminal(),
+                    HeaderHit::Hide if self.terminal.dual => {
+                        self.toggle_dual_terminal(self.terminal_right());
+                    }
                     HeaderHit::Hide => self.click_terminal_button(),
                     HeaderHit::Editor => self.move_terminal_to_editor(),
                     HeaderHit::Panel => self.move_terminal_to_panel(),
@@ -518,13 +521,24 @@ impl App {
             Target::TerminalDivider => {
                 // 最大化、还原途中按下时停在终点，从当前大小开始拖。
                 self.terminal.grow = None;
-                let l = self.layout.terminal;
-                let (start, size) = if self.terminal_right() {
-                    (x, l.w)
+                let right = if self.terminal.dual {
+                    self.layout.terminal_secondary_divider.contains(x, y)
                 } else {
-                    (y, l.h)
+                    self.terminal_right()
                 };
-                self.pointer.drag = Drag::TerminalDivider { start, size };
+                let (start, size) = if right {
+                    (
+                        x,
+                        if self.terminal.dual {
+                            self.layout.terminal_secondary.w
+                        } else {
+                            self.layout.terminal.w
+                        },
+                    )
+                } else {
+                    (y, self.layout.terminal.h)
+                };
+                self.pointer.drag = Drag::TerminalDivider { start, size, right };
                 self.terminal_dragging(true);
             }
         }

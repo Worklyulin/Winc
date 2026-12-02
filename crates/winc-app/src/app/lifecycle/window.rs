@@ -559,6 +559,8 @@ impl App {
         let full = self.terminal_fill();
         let l = &mut self.layout;
         l.terminal = Rect::default();
+        l.terminal_secondary = Rect::default();
+        l.terminal_secondary_divider = Rect::default();
         l.terminal_divider = Rect::default();
         l.column = Rect::default();
         if shown <= 0.0 {
@@ -572,6 +574,10 @@ impl App {
             l.editor.bottom() - l.top_bar.y,
         );
         l.column = column;
+        if self.terminal.dual {
+            self.place_dual_terminal(column, shown);
+            return;
+        }
         if full >= 1.0 {
             self.place_full_terminal(column, shown, right);
             return;
@@ -626,6 +632,52 @@ impl App {
                 mix(from.h, column.h),
             );
             l.terminal_divider = Rect::default();
+        }
+    }
+
+    /// 双终端布局：右侧栏占整列，底部面板只占其左侧，互不遮挡。
+    fn place_dual_terminal(&mut self, column: Rect, shown: f32) {
+        let l = &mut self.layout;
+        let gap = if shown < 1.0 { 0.0 } else { ISLAND_GAP };
+        // 在窄窗口里让两侧逐渐缩小，而不是悄悄隐藏打开的右侧终端。
+        let available = (l.editor.w - ISLAND_GAP).max(0.0);
+        let keep = terminal::EDITOR_MIN_WIDTH.min(available / 2.0);
+        let room = (available - keep).max(0.0);
+        if self.terminal.dual_right_open && room > 0.0 {
+            let wanted = if self.terminal.width > 0.0 {
+                self.terminal.width
+            } else {
+                terminal::DEFAULT_WIDTH
+            };
+            let w = wanted.clamp(terminal::MIN_WIDTH.min(room), room);
+            let shrink = ((w + ISLAND_GAP) * shown).round();
+            for rect in [&mut l.top_bar, &mut l.tabs, &mut l.editor, &mut l.text] {
+                rect.w = (rect.w - shrink).max(0.0);
+            }
+            l.search.x -= shrink;
+            if l.picker.w > 0.0 {
+                l.picker.w = l.picker.w.min(l.editor.w - 48.0).max(0.0);
+                l.picker.x = (l.editor.x + (l.editor.w - l.picker.w) / 2.0).round();
+            }
+            l.terminal_secondary = Rect::new(l.editor.right() + ISLAND_GAP, column.y, w, column.h);
+            l.terminal_secondary_divider = Rect::new(l.editor.right(), column.y, gap, column.h);
+        }
+        let available = (l.editor.h - ISLAND_GAP).max(0.0);
+        let keep = terminal::EDITOR_MIN.min(available / 2.0);
+        let room = (available - keep).max(0.0);
+        if self.terminal.dual_bottom_open && room > 0.0 {
+            let wanted = if self.terminal.height > 0.0 {
+                self.terminal.height
+            } else {
+                terminal::DEFAULT_HEIGHT
+            };
+            let h = wanted.clamp(terminal::MIN_HEIGHT.min(room), room);
+            let shrink = ((h + ISLAND_GAP) * shown).round();
+            for rect in [&mut l.editor, &mut l.gutter, &mut l.text] {
+                rect.h = (rect.h - shrink).max(0.0);
+            }
+            l.terminal = Rect::new(l.editor.x, l.editor.bottom() + ISLAND_GAP, l.editor.w, h);
+            l.terminal_divider = Rect::new(l.editor.x, l.editor.bottom(), l.editor.w, gap);
         }
     }
 

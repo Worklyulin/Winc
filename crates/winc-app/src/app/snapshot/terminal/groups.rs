@@ -335,3 +335,39 @@ fn losing_focus_cancels_a_tab_drag() {
     assert_eq!(tab_ids(&app), [vec![1, 2]]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn bottom_and_right_terminals_keep_independent_input_and_restore_layout() {
+    let (mut app, dir, log) = grouped("terminal-dual-layout");
+    move_to_group(&mut app);
+    let original = tab_ids(&app);
+    app.set_terminal_dual();
+    paint(&mut app);
+    let cards = app.terminal_group_cards_in(app.layout.terminal);
+    let bottom = cards[0];
+    let right = cards[1];
+    assert!(bottom.w > 0.0 && bottom.h > 0.0, "{cards:?}");
+    assert!(right.w > 0.0 && right.h > 0.0, "{cards:?}");
+    assert!(bottom.right() < right.x && bottom.y > right.y, "{cards:?}");
+    assert!(group_hit(&app, 0, HeaderHit::Tab(0)).is_some());
+    assert!(group_hit(&app, 1, HeaderHit::Tab(0)).is_some());
+    for (at, bytes) in [(0, b"bottom".as_slice()), (1, b"right".as_slice())] {
+        let card = cards[at];
+        click(&mut app, (card.x + 30.0, card.y + card.h * 0.7));
+        assert_eq!(app.terminal.group_at, at);
+        app.terminal_input(bytes.to_vec());
+    }
+    let sent = app.sent_to_helper(&log);
+    for (at, bytes) in [(0, b"bottom".as_slice()), (1, b"right".as_slice())] {
+        assert!(sent.iter().any(|m| matches!(m, ToHelper::Input { tab, bytes: b, .. } if *tab == original[at][0] && b == bytes)), "{sent:?}");
+    }
+    let saved = app.terminal_session_with_tabs(&[]).unwrap();
+    assert!(saved.dual);
+    assert_eq!(saved.groups.len(), 2);
+    let mut restored = app_with(&dir.join("short.rs"), false);
+    restored.config.terminal_enabled = Some(true);
+    restored.restore_terminal(&saved);
+    assert!(restored.terminal.dual);
+    assert_eq!(restored.terminal.group_count(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}

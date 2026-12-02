@@ -112,10 +112,23 @@ impl TerminalPanel {
         self.editor_at(self.group_at)
     }
 
+    /// 双区域时某个停靠栏是否属于右侧；编辑器栏不参与分配。
+    pub(crate) fn dual_group_right(&self, at: usize) -> bool {
+        self.dual_first_right || self.panel_groups().next() != Some(at)
+    }
+
     /// 第 `at` 栏的内容是否正在显示。
     pub(crate) fn group_shown(&self, at: usize) -> bool {
         match self.groups.get(at).filter(|group| group.editor.is_some()) {
             Some(group) => group.shown,
+            None if self.dual => {
+                self.open
+                    && if self.dual_group_right(at) {
+                        self.dual_right_open
+                    } else {
+                        self.dual_bottom_open
+                    }
+            }
             None => self.open,
         }
     }
@@ -201,6 +214,12 @@ impl TerminalPanel {
             self.groups.push(TermGroup::new());
         }
         let at = at.min(self.groups.len());
+        self.want_groups.resize(self.want.len(), self.group_at);
+        for group in &mut self.want_groups {
+            if *group >= at {
+                *group += 1;
+            }
+        }
         self.groups.insert(at, TermGroup::new());
         if at <= self.group_at {
             self.group_at += 1;
@@ -343,6 +362,27 @@ impl App {
     /// 面板栏的位置按全局分栏编号存放；编辑器终端的槽位为空矩形。
     pub(crate) fn terminal_group_cards_in(&self, card: Rect) -> Vec<Rect> {
         let t = &self.terminal;
+        if t.dual {
+            let panels: Vec<_> = t.panel_groups().collect();
+            let mut cards = vec![Rect::default(); t.group_count()];
+            if let Some((&first, remaining)) = panels.split_first() {
+                let rest = if t.dual_first_right {
+                    panels.as_slice()
+                } else {
+                    cards[first] = card;
+                    remaining
+                };
+                let shares: Vec<_> = rest
+                    .iter()
+                    .map(|&at| t.groups.get(at).map_or(1.0, |group| group.share))
+                    .collect();
+                let right = group_cards(self.layout.terminal_secondary, &shares, true);
+                for (&at, rect) in rest.iter().zip(right) {
+                    cards[at] = rect;
+                }
+            }
+            return cards;
+        }
         let shares = t.panel_shares();
         if shares.is_empty() {
             return vec![Rect::default(); t.group_count()];
@@ -381,7 +421,9 @@ impl App {
             }
             return None;
         }
-        if self.layout.terminal.contains(x, y) && !self.docked_search_shown() {
+        if (self.layout.terminal.contains(x, y) && !self.docked_search_shown())
+            || self.layout.terminal_secondary.contains(x, y)
+        {
             let cards = self.terminal_group_cards_in(self.layout.terminal);
             if let Some(at) = cards.iter().position(|card| card.contains(x, y)) {
                 return Some(at);
@@ -404,6 +446,10 @@ impl App {
         let t = &self.terminal;
         if t.editor_document().is_some() {
             return false;
+        }
+        if t.dual {
+            let side = t.dual_group_right(t.group_at);
+            return t.panel_groups().find(|&at| t.dual_group_right(at) == side) == Some(t.group_at);
         }
         let corner = if self.terminal_right() {
             t.panel_groups().next()
@@ -618,9 +664,9 @@ impl App {
         (x, y): (f32, f32),
         from: Option<usize>,
     ) -> Option<(GroupDrop, Rect)> {
-        if !self.layout.terminal.contains(x, y)
+        if !(self.layout.terminal.contains(x, y) || self.layout.terminal_secondary.contains(x, y))
             || self.overlay_covers(x, y)
-            || self.docked_search_shown()
+            || (self.docked_search_shown() && self.layout.terminal.contains(x, y))
         {
             return None;
         }
@@ -705,6 +751,28 @@ impl App {
                 self.detach_terminal_editor_document(document);
             }
         }
+        if self.terminal.dual && self.terminal.want.is_empty() && self.terminal.run_queue.is_empty()
+        {
+            let t = &self.terminal;
+            let bottom = t
+                .panel_groups()
+                .any(|at| !t.dual_group_right(at) && !t.group_tabs(at).is_empty());
+            let right = t
+                .panel_groups()
+                .any(|at| t.dual_group_right(at) && !t.group_tabs(at).is_empty());
+            let search =
+                self.search_dialog.docked && self.search_dialog.in_panel && t.dual_bottom_open;
+            if !bottom && !search {
+                self.terminal.dual_bottom_open = false;
+                self.terminal.dual_first_right = right;
+            }
+            if !right {
+                self.terminal.dual_right_open = false;
+            }
+            if !self.terminal.dual_bottom_open && !self.terminal.dual_right_open {
+                self.set_terminal_open(false);
+            }
+        }
         let area = [crate::app::ScrollArea::Terminal];
         if let Some(tab) = self.terminal.tab_mut() {
             self.scroll.bars.exchange(&mut tab.scrollbars, &area);
@@ -722,6 +790,10 @@ impl App {
 
     /// 面板中相邻停靠栏之间的分隔线，不包含编辑器终端。
     pub(crate) fn terminal_group_dividers(&self) -> Vec<Rect> {
+        if self.terminal.dual {
+            // 双区域之间没有同一面板内的分栏线。
+            return Vec::new();
+        }
         let card = self.layout.terminal;
         let cards = self.terminal_group_cards_in(card);
         let mut panels = self.terminal.panel_groups();

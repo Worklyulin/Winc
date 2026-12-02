@@ -191,6 +191,12 @@ impl App {
             MenuTarget::Project => match command {
                 MenuCommand::OpenRecent(i) => self.run_start_action(StartAction::Recent(i)),
                 MenuCommand::OpenRecentInNewWindow(i) => self.open_recent_in_new_window(i),
+                MenuCommand::WorkspaceColor(color) => {
+                    if let Some(root) = self.editor.root().map(std::path::Path::to_path_buf) {
+                        self.update_state(move |state| state.set_workspace_color(&root, color));
+                        self.request_redraw();
+                    }
+                }
                 MenuCommand::NewWindow => self.new_window(None),
                 MenuCommand::OpenFolder => self.pick(Pick::OpenFolder),
                 MenuCommand::AddFolder => self.ask_add_folder(),
@@ -375,11 +381,11 @@ impl App {
                     self.set_zoom(zoom);
                 }
             }
-            MenuTarget::TerminalPosition => {
-                if let MenuCommand::TerminalPosition(right) = command {
-                    self.set_terminal_position(right);
-                }
-            }
+            MenuTarget::TerminalPosition => match command {
+                MenuCommand::TerminalPosition(right) => self.set_terminal_position(right),
+                MenuCommand::TerminalPositionBoth => self.set_terminal_dual(),
+                _ => {}
+            },
             MenuTarget::TerminalTabPosition => {
                 if let MenuCommand::TerminalTabPosition(right) = command {
                     self.set_terminal_tab_position(right);
@@ -632,6 +638,7 @@ impl App {
             MenuCommand::TerminalClear => self.clear_terminal(),
             MenuCommand::TerminalMaximize => self.toggle_terminal_maximized(),
             MenuCommand::TerminalDock => self.toggle_terminal_position(),
+            MenuCommand::TerminalPositionBoth => self.set_terminal_dual(),
             MenuCommand::NewTerminal => self.new_terminal_tab(),
             MenuCommand::SplitTerminal => self.split_terminal(),
             MenuCommand::MoveTerminalRight | MenuCommand::MoveTerminalDown => {

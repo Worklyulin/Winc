@@ -428,8 +428,18 @@ impl App {
     /// 把结果放进底部面板的「搜索」标签并关闭对话框（`⌘↩`，Windows、Linux 上为 `Ctrl+↩`）。
     pub(in crate::app) fn dock_search_results(&mut self) {
         self.close_search_dialog();
-        // 「搜索」标签在第一栏的标签栏上。
-        let group = self.ensure_terminal_panel_group();
+        if self.terminal.dual && !self.terminal.dual_bottom_open {
+            self.open_dual_terminal(false);
+        }
+        // 「搜索」标签在底部栏的标签栏上。
+        let bottom = self
+            .terminal
+            .panel_groups()
+            .find(|&at| !self.terminal.dual || !self.terminal.dual_group_right(at));
+        let group = match bottom {
+            Some(group) => group,
+            None => self.ensure_terminal_panel_group(),
+        };
         self.focus_terminal_group(group);
         let d = &mut self.search_dialog;
         d.docked = true;
@@ -449,7 +459,17 @@ impl App {
 
     /// 在底部面板中显示「搜索」标签，焦点放进结果列表。
     pub(in crate::app) fn show_docked_search(&mut self) {
-        let group = self.ensure_terminal_panel_group();
+        if self.terminal.dual && !self.terminal.dual_bottom_open {
+            self.open_dual_terminal(false);
+        }
+        let bottom = self
+            .terminal
+            .panel_groups()
+            .find(|&at| !self.terminal.dual || !self.terminal.dual_group_right(at));
+        let group = match bottom {
+            Some(group) => group,
+            None => self.ensure_terminal_panel_group(),
+        };
         self.focus_terminal_group(group);
         self.search_dialog.in_panel = true;
         self.focus = Focus::SearchDock;
@@ -474,7 +494,16 @@ impl App {
     /// 底部面板正在显示「搜索」标签。
     pub(crate) fn docked_search_shown(&self) -> bool {
         let d = &self.search_dialog;
-        d.docked && d.in_panel && self.terminal.open
+        d.docked
+            && d.in_panel
+            && self.terminal.open
+            && (!self.terminal.dual || self.terminal.dual_bottom_open)
+    }
+
+    /// 当前正在绘制的终端栏是否显示停靠的搜索结果。
+    pub(crate) fn docked_search_here(&self) -> bool {
+        self.docked_search_shown()
+            && (!self.terminal.dual || !self.terminal.dual_group_right(self.terminal.group_at))
     }
 
     /// 返回底部面板「搜索」标签中各部件的位置；没有显示时返回 `None`。

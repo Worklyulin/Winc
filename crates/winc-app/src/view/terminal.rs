@@ -95,11 +95,13 @@ fn draw_tab_drop(app: &App, frame: &mut Frame<'_>) {
 /// 分栏时各栏依次换进来绘制，正在用的一栏最后画，它的按钮留在 `hits.terminal` 里。
 fn draw_panel(app: &mut App, frame: &mut Frame<'_>) {
     let card = app.layout.terminal;
-    if card.h <= 0.0 || card.w <= 0.0 {
+    let side = app.layout.terminal_secondary;
+    if (card.h <= 0.0 || card.w <= 0.0) && (side.h <= 0.0 || side.w <= 0.0) {
         return;
     }
     let p = app.palette;
     frame.rect(card, p.editor_bg);
+    frame.rect(side, p.editor_bg);
     // 「搜索」标签显示时整个面板都是搜索结果，标签栏是第一栏的。
     if app.docked_search_shown() {
         let Some(at) = app.terminal.panel_groups().next() else {
@@ -119,7 +121,9 @@ fn draw_panel(app: &mut App, frame: &mut Frame<'_>) {
             app.hits.terminal = previous;
         }
         workspace::search_dialog::draw_dock(app, frame);
-        return;
+        if !app.terminal.dual {
+            return;
+        }
     }
     let cards = app.terminal_group_cards_in(card);
     let focused = app.terminal.group_at;
@@ -127,7 +131,15 @@ fn draw_panel(app: &mut App, frame: &mut Frame<'_>) {
     app.hits
         .terminal_groups
         .resize_with(app.terminal.group_count(), Vec::new);
-    let groups: Vec<_> = app.terminal.panel_groups().collect();
+    let search_group = app
+        .docked_search_shown()
+        .then(|| app.terminal.panel_groups().next())
+        .flatten();
+    let groups: Vec<_> = app
+        .terminal
+        .panel_groups()
+        .filter(|at| app.terminal.group_shown(*at) && Some(*at) != search_group)
+        .collect();
     let previous = std::mem::take(&mut app.hits.terminal);
     for at in groups
         .iter()
@@ -147,7 +159,7 @@ fn draw_panel(app: &mut App, frame: &mut Frame<'_>) {
         });
         app.pointer.hover = hover;
     }
-    if app.terminal.editor_at(focused).is_some() {
+    if app.terminal.editor_at(focused).is_some() || search_group == Some(focused) {
         app.hits.terminal = previous;
     }
     // 分栏之间的分隔线，悬停或拖动时加深。
@@ -655,6 +667,7 @@ fn draw_header(app: &mut App, frame: &mut Frame<'_>, card: Rect) {
     app.note_stop_button();
     let p = app.palette;
     let header = Rect::new(card.x, card.y, card.w, header_height(card));
+    frame.rect(header, super::workspace_color(app, p.frame_bg));
     let y = card.y + (header.h - TAB_H) / 2.0;
     // 标签栏与窗口顶栏控件在纵向重叠时才让位：右侧让给窗口按钮，左侧让给侧栏开关。
     let overlaps_header = |rect: Rect| rect.y < header.bottom() && rect.bottom() > header.y;
@@ -675,13 +688,13 @@ fn draw_header(app: &mut App, frame: &mut Frame<'_>, card: Rect) {
     let button_y = card.y + (header.h - BUTTON) / 2.0;
     // 分栏时面板的按钮（运行配置、最大化、换位置、收起）只放在挨着面板右上角的那一栏，
     // 其他栏的右端只有拆分。
-    let actions = app.docked_search_shown() || app.terminal_panel_actions_here();
+    let actions = app.docked_search_here() || app.terminal_panel_actions_here();
     let vertical = app.terminal_tab_list().is_some();
     let slot = BUTTON + TAB_GAP;
     let hide = Rect::new(end - BUTTONS_END - BUTTON, button_y, BUTTON, BUTTON);
     let position = Rect::new(hide.x - slot, button_y, BUTTON, BUTTON);
     // 面板窄时依次省去拆分、移到编辑器标签、最大化，给标签留出 `TABS_KEPT`。
-    let docked = app.docked_search_shown();
+    let docked = app.docked_search_here();
     // 能选的 shell 不止一个时，「+」右边是选 shell 的按钮。
     let shell_menu = app.terminal_shell_list().len() > 1;
     let tabs = match vertical {
@@ -698,7 +711,7 @@ fn draw_header(app: &mut App, frame: &mut Frame<'_>, card: Rect) {
             Rect::new(x, button_y, BUTTON, BUTTON)
         })
     };
-    let maximize = next(kept >= 1);
+    let maximize = next(kept >= 1 && !app.terminal.dual);
     let editor = next(kept >= 2);
     let split = match actions {
         true => next(kept >= 3),
@@ -995,7 +1008,7 @@ fn draw_terminal_tab(
             .map(|caret| caret.intersect(clip))
             .filter(|caret| caret.w > 0.0 && caret.h > 0.0);
     }
-    let active = i == app.terminal.active && !app.docked_search_shown();
+    let active = i == app.terminal.active && !app.docked_search_here();
     let hovered = matches!(app.pointer.hover, Hover::TerminalHeader(HeaderHit::Tab(j) | HeaderHit::Close(j)) if j == i);
     // 字色和编辑区的标签一样：正在看的用正文色，不管焦点在不在面板上。
     let color = match (active, tab.ended.is_some()) {

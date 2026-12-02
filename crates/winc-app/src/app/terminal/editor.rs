@@ -82,7 +82,8 @@ impl App {
 
     /// 拖进窗口的文件松手在 (`x`, `y`) 处时是否交给终端：落在终端面板里，且有终端标签。
     pub(crate) fn terminal_takes_drop(&self, x: f32, y: f32) -> bool {
-        self.layout.terminal.contains(x, y) && self.terminal.tab().is_some()
+        self.terminal_group_at(x, y)
+            .is_some_and(|at| !self.terminal.group_tabs(at).is_empty())
     }
 
     /// 文件拖到了终端上（见 [`Self::terminal_takes_drop`]）：在光标处插入加好引号的路径，后面

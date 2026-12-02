@@ -669,6 +669,7 @@ impl Hover {
                 | Hover::Status(
                     StatusItem::Position
                         | StatusItem::Terminal
+                        | StatusItem::TerminalRight
                         | StatusItem::GitPanel
                         | StatusItem::Remote
                         | StatusItem::Settings
@@ -860,6 +861,7 @@ enum Drag {
     TerminalDivider {
         start: f32,
         size: f32,
+        right: bool,
     },
     /// 拖动 Git 面板的上沿：按下时的纵坐标、面板当时的高度（逻辑像素）。
     GitPanelDivider {

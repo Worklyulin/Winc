@@ -106,3 +106,8 @@ terminal-run-finished = 已完成
 terminal-run-failed = 「{ $name }」运行失败（退出码 { $code }）
 terminal-run-menu-running = 运行中 · { $command }
 terminal-split-group = { $count } 个终端
+
+terminal-show-bottom = 显示底部终端
+terminal-hide-bottom = 收起底部终端
+terminal-show-right = 显示右侧终端
+terminal-hide-right = 收起右侧终端

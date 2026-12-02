@@ -626,7 +626,10 @@ fn status_icons_keep_equal_gaps_between_their_ink() {
         }
     }
     let gaps: Vec<f32> = spans.windows(2).map(|w| w[1].0 - w[0].1).collect();
-    assert_eq!(gaps.len(), 2, "{spans:?}");
-    assert!((gaps[0] - gaps[1]).abs() <= 0.5, "{gaps:?}");
+    assert_eq!(gaps.len(), 3, "{spans:?}");
+    assert!(
+        gaps.windows(2).all(|g| (g[0] - g[1]).abs() <= 0.5),
+        "{gaps:?}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

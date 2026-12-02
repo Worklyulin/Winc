@@ -125,3 +125,8 @@ terminal-split-group = { $count ->
     [one] { $count } terminal
    *[other] { $count } terminals
 }
+
+terminal-show-bottom = Show Bottom Terminal
+terminal-hide-bottom = Hide Bottom Terminal
+terminal-show-right = Show Right Terminal
+terminal-hide-right = Hide Right Terminal

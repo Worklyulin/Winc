@@ -48,7 +48,8 @@ Measured on macOS; results vary with hardware and system load.
 | Preview | Markdown with math and Mermaid diagrams, images, SVG, PDF and LaTeX (macOS and Windows), Word documents, and spreadsheets, with the source one click away |
 | Git | Side-by-side diffs with word-level highlights, all uncommitted changes in one tab, staging by hunk, committing selected lines, push, a commit graph, and blame |
 | Project | A file tree, quick open, and project search that follows `.gitignore`, in the sidebar or a dialog, with results as a list or a tree |
-| Terminal | An integrated terminal with split panes and tab groups that loads project Python environments automatically |
+| Terminal | Integrated terminal with independent bottom and right panels. Use the two status bar buttons to show or hide them; hiding preserves their shells, while closing the last tab closes that panel |
+| Workspace color | Choose a window color from the project menu; it is remembered separately for each local or SSH workspace |
 | Remote | Experimental SSH remote: edit, search, format, use Git, and open terminals in folders on Linux hosts; on Windows, open folders in WSL distributions |
 | Interface | Sixteen built-in light and dark themes, and a complete interface in English and Simplified Chinese |
 | Modules | Git, the terminal, and SSH remote can each be turned off; the start page sets up appearance, theme, language, and modules on first launch |

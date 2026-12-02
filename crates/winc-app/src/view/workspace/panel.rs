@@ -958,12 +958,33 @@ pub(in crate::view) fn tooltip(app: &App) -> Option<(Rect, String)> {
         }
         Hover::Status(item @ crate::app::StatusItem::Terminal) => {
             let rect = app.hits.status.iter().find(|(_, i)| *i == item)?.0;
-            let label = if app.terminal.open {
+            let open = app.terminal.open && (!app.terminal.dual || app.terminal.dual_bottom_open);
+            let label = if app.terminal.dual {
+                if open {
+                    t!("terminal-hide-bottom")
+                } else {
+                    t!("terminal-show-bottom")
+                }
+            } else if open {
                 t!("terminal-hide-panel")
             } else {
                 t!("terminal-show-panel")
             };
             Some((rect, with_key(label, Some(Action::ToggleTerminalPanel))))
+        }
+        Hover::Status(item @ crate::app::StatusItem::TerminalRight) => {
+            let rect = app.hits.status.iter().find(|(_, i)| *i == item)?.0;
+            let open = if app.terminal.dual {
+                app.terminal.open && app.terminal.dual_right_open
+            } else {
+                app.terminal.open && app.terminal_right()
+            };
+            let label = if open {
+                t!("terminal-hide-right")
+            } else {
+                t!("terminal-show-right")
+            };
+            Some((rect, with_key(label, None)))
         }
         Hover::Status(item @ crate::app::StatusItem::GitPanel) => {
             let rect = app.hits.status.iter().find(|(_, i)| *i == item)?.0;

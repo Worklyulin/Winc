@@ -32,6 +32,8 @@ pub enum StatusItem {
     Branch,
     /// 终端面板的开关（终端模块开着时在设置按钮左边）。
     Terminal,
+    /// 右侧终端面板开关。
+    TerminalRight,
     /// Git 面板的开关（日志在 Git 面板中时在终端开关左边）。
     GitPanel,
     /// 连接远端主机的按钮（远程模块开着时在终端开关左边）：点击打开主机面板。
@@ -62,6 +64,9 @@ impl App {
     pub(in crate::app) fn open_status_menu(&mut self, item: StatusItem) {
         if item == StatusItem::Terminal {
             return self.click_terminal_button();
+        }
+        if item == StatusItem::TerminalRight {
+            return self.toggle_dual_terminal(true);
         }
         if item == StatusItem::GitPanel {
             return self.click_git_panel_button();
@@ -102,6 +107,7 @@ impl App {
                 StatusItem::Position
                 | StatusItem::Branch
                 | StatusItem::Terminal
+                | StatusItem::TerminalRight
                 | StatusItem::GitPanel
                 | StatusItem::Remote
                 | StatusItem::Settings

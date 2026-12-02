@@ -478,3 +478,530 @@ fn the_new_editor_terminal_command_works_without_a_panel() {
     assert!(!resized, "{sent:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn dual_terminal_panels_are_visible_focusable_resizable_and_saved() {
+    let (mut app, dir, _) = terminal_app("dual-terminal-panels");
+    let size = app.terminal_size();
+    app.terminal.tabs.push(TermTab::new(2, size));
+    app.terminal.active = 1;
+    app.move_terminal_to_new_group();
+    app.set_terminal_dual();
+    paint(&mut app);
+    let cards = app.terminal_group_cards_in(app.layout.terminal);
+    assert_eq!(cards.len(), 2);
+    assert!(cards[0].w > 0.0 && cards[0].h > 0.0, "{cards:?}");
+    assert!(cards[1].w > 0.0 && cards[1].h > 0.0, "{cards:?}");
+    assert!(
+        cards[0].right() < cards[1].x && cards[0].y > cards[1].y,
+        "{cards:?}"
+    );
+    for (at, id) in [(0, 1), (1, 2)] {
+        let card = cards[at];
+        assert!(
+            app.hits.terminal_groups[at]
+                .iter()
+                .any(|(_, hit)| *hit == HeaderHit::Tab(0))
+        );
+        click(&mut app, (card.x + 30.0, card.y + card.h * 0.7));
+        assert_eq!(app.terminal.group_at, at);
+        assert_eq!(app.terminal.tab().map(|tab| tab.id), Some(id));
+    }
+    let divider = app.layout.terminal_secondary_divider;
+    let old_width = app.layout.terminal_secondary.w;
+    app.on_mouse_move(divider.x + divider.w / 2.0, divider.y + divider.h / 2.0);
+    app.on_mouse_down(MouseButton::Left);
+    app.on_mouse_move(divider.x - 40.0, divider.y + divider.h / 2.0);
+    app.on_mouse_up(MouseButton::Left);
+    assert!(app.layout.terminal_secondary.w > old_width);
+    let saved = app.terminal_session_with_tabs(&[]).unwrap();
+    assert!(saved.dual && saved.open);
+    assert_eq!(saved.groups.len(), 2);
+    let mut restored = app_with(&dir.join("short.rs"), false);
+    restored.config.terminal_enabled = Some(true);
+    restored.restore_terminal(&saved);
+    assert!(restored.terminal.dual);
+    assert_eq!(restored.terminal.group_count(), 2);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn enabling_dual_from_one_terminal_queues_a_second_in_the_right_group() {
+    use crate::app::input::context_menu::MenuCommand;
+    let (mut app, dir, _) = terminal_app("dual-terminal-create");
+    app.set_terminal_dual();
+    assert!(app.terminal.dual);
+    assert_eq!(app.terminal.group_count(), 2);
+    assert_eq!(app.terminal.group_tabs(0)[0].id, 1);
+    assert_eq!(app.terminal.group_at, 1);
+    assert_eq!(app.terminal.want.len(), 1);
+    assert!(app.menu_checked(MenuCommand::TerminalPositionBoth));
+    assert!(!app.menu_checked(MenuCommand::TerminalPosition(false)));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Run with `WINC_PTY` pointing at a built Windows helper and its ConPTY DLLs.
+#[cfg(windows)]
+#[test]
+#[ignore = "requires a built winc-pty and ConPTY"]
+fn dual_terminals_run_independent_windows_shells() {
+    let dir = sample_folder("terminal-dual-live");
+    let mut app = app_with(&dir.join("short.rs"), false);
+    app.config.terminal_shell = Some("powershell.exe".to_owned());
+    app.config.terminal_enabled = Some(true);
+    app.toggle_terminal();
+    assert!(app.terminal.error.is_none(), "{:?}", app.terminal.error);
+    let wait = |app: &mut App, done: &dyn Fn(&App) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !done(app) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "terminal timeout: {:?}",
+                app.terminal.error
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.poll_terminal();
+            paint(app);
+            app.after_terminal_frame();
+        }
+    };
+    wait(&mut app, &|app| app.terminal.tab().is_some());
+    app.set_terminal_dual();
+    wait(&mut app, &|app| {
+        app.terminal.group_count() == 2
+            && !app.terminal.group_tabs(0).is_empty()
+            && !app.terminal.group_tabs(1).is_empty()
+    });
+    let contains = |app: &App, at: usize, marker: &str| {
+        app.terminal
+            .group_tabs(at)
+            .iter()
+            .any(|tab| tab.rows.iter().any(|line| line.trimmed().contains(marker)))
+    };
+    app.focus_terminal_group(0);
+    app.terminal_input(b"echo WINC_BOTTOM_4072\r".to_vec());
+    app.focus_terminal_group(1);
+    app.terminal_input(b"echo WINC_RIGHT_9305\r".to_vec());
+    wait(&mut app, &|app| {
+        contains(app, 0, "WINC_BOTTOM_4072") && contains(app, 1, "WINC_RIGHT_9305")
+    });
+    assert!(!contains(&app, 0, "WINC_RIGHT_9305"));
+    assert!(!contains(&app, 1, "WINC_BOTTOM_4072"));
+    let old_right = app.terminal.group_tabs(1)[0].id;
+    app.confirmed_terminal_close(old_right, true);
+    paint(&mut app);
+    assert!(!app.terminal.dual_right_open);
+    assert_eq!(app.layout.terminal_secondary.w, 0.0);
+    assert!(contains(&app, 0, "WINC_BOTTOM_4072"));
+    let button = app
+        .hits
+        .status
+        .iter()
+        .find(|(_, item)| *item == StatusItem::TerminalRight)
+        .unwrap()
+        .0;
+    click(
+        &mut app,
+        (button.x + button.w / 2.0, button.y + button.h / 2.0),
+    );
+    wait(&mut app, &|app| {
+        app.terminal.group_count() == 2 && !app.terminal.group_tabs(1).is_empty()
+    });
+    assert_ne!(app.terminal.group_tabs(1)[0].id, old_right);
+    app.focus_terminal_group(1);
+    app.terminal_input(b"echo WINC_RIGHT_REOPENED_5286\r".to_vec());
+    wait(&mut app, &|app| {
+        contains(app, 1, "WINC_RIGHT_REOPENED_5286")
+    });
+    assert!(contains(&app, 0, "WINC_BOTTOM_4072"));
+    let reopened = app.terminal.group_tabs(1)[0].id;
+    app.terminal_input(
+        b"Start-Sleep -Milliseconds 700; Write-Output ('WINC_HIDDEN_' + 'REFRESH_6294')\r".to_vec(),
+    );
+    app.toggle_dual_terminal(true);
+    assert!(!app.terminal.dual_right_open);
+    let until = std::time::Instant::now() + std::time::Duration::from_millis(1200);
+    while std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        app.poll_terminal();
+        paint(&mut app);
+        app.after_terminal_frame();
+    }
+    app.toggle_dual_terminal(true);
+    assert_eq!(app.terminal.group_tabs(1)[0].id, reopened);
+    wait(&mut app, &|app| {
+        contains(app, 1, "WINC_HIDDEN_REFRESH_6294")
+    });
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn two_docked_terminals(name: &str) -> (App, PathBuf) {
+    let (mut app, dir, _) = terminal_app(name);
+    let size = app.terminal_size();
+    app.terminal.tabs.push(TermTab::new(2, size));
+    app.terminal.active = 1;
+    app.move_terminal_to_new_group();
+    app.set_terminal_dual();
+    paint(&mut app);
+    (app, dir)
+}
+
+#[test]
+fn closing_the_last_right_terminal_hides_the_area_and_status_button_reopens_it() {
+    let (mut app, dir) = two_docked_terminals("dual-close-right");
+    let close = app.hits.terminal_groups[1]
+        .iter()
+        .find(|(_, hit)| *hit == HeaderHit::Close(0))
+        .unwrap()
+        .0;
+    click(&mut app, (close.x + close.w / 2.0, close.y + close.h / 2.0));
+    paint(&mut app);
+    assert!(!app.terminal.dual_right_open);
+    assert!(app.terminal.dual_bottom_open);
+    assert_eq!(app.layout.terminal_secondary.w, 0.0);
+    assert_eq!(app.terminal.tab().map(|tab| tab.id), Some(1));
+    let button = app
+        .hits
+        .status
+        .iter()
+        .find(|(_, item)| *item == StatusItem::TerminalRight)
+        .unwrap()
+        .0;
+    click(
+        &mut app,
+        (button.x + button.w / 2.0, button.y + button.h / 2.0),
+    );
+    paint(&mut app);
+    assert!(app.terminal.dual_right_open);
+    assert!(app.layout.terminal_secondary.w > 0.0);
+    assert_eq!(app.terminal.group_count(), 2);
+    assert_eq!(app.terminal.group_tabs(0)[0].id, 1);
+    assert_eq!(app.terminal.want.len(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn closing_the_bottom_terminal_keeps_the_right_and_bottom_can_be_reopened() {
+    let (mut app, dir) = two_docked_terminals("dual-close-bottom");
+    let close = app.hits.terminal_groups[0]
+        .iter()
+        .find(|(_, hit)| *hit == HeaderHit::Close(0))
+        .unwrap()
+        .0;
+    click(&mut app, (close.x + close.w / 2.0, close.y + close.h / 2.0));
+    paint(&mut app);
+    assert!(!app.terminal.dual_bottom_open && app.terminal.dual_right_open);
+    assert!(app.terminal.dual_first_right);
+    assert_eq!(app.layout.terminal.h, 0.0);
+    assert_eq!(app.terminal.tab().map(|tab| tab.id), Some(2));
+    let button = app
+        .hits
+        .status
+        .iter()
+        .find(|(_, item)| *item == StatusItem::Terminal)
+        .unwrap()
+        .0;
+    click(
+        &mut app,
+        (button.x + button.w / 2.0, button.y + button.h / 2.0),
+    );
+    paint(&mut app);
+    assert!(app.terminal.dual_bottom_open && !app.terminal.dual_first_right);
+    assert!(app.layout.terminal.h > 0.0);
+    assert_eq!(app.terminal.group_tabs(1)[0].id, 2);
+    assert_eq!(app.terminal.want.len(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn hiding_and_reopening_the_right_panel_keeps_its_terminal() {
+    let (mut app, dir) = two_docked_terminals("dual-hide-right");
+    let hide = app.hits.terminal_groups[1]
+        .iter()
+        .find(|(_, hit)| *hit == HeaderHit::Hide)
+        .unwrap()
+        .0;
+    click(&mut app, (hide.x + hide.w / 2.0, hide.y + hide.h / 2.0));
+    paint(&mut app);
+    assert!(!app.terminal.dual_right_open);
+    assert_eq!(app.layout.terminal_secondary.w, 0.0);
+    assert_eq!(app.terminal.group_tabs(1)[0].id, 2);
+    let button = app
+        .hits
+        .status
+        .iter()
+        .find(|(_, item)| *item == StatusItem::TerminalRight)
+        .unwrap()
+        .0;
+    click(
+        &mut app,
+        (button.x + button.w / 2.0, button.y + button.h / 2.0),
+    );
+    paint(&mut app);
+    assert!(app.terminal.dual_right_open);
+    assert!(app.layout.terminal_secondary.w > 0.0);
+    assert_eq!(app.terminal.group_tabs(1)[0].id, 2);
+    assert!(app.terminal.want.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn each_status_switch_reopens_its_own_hidden_session_even_when_both_are_hidden() {
+    let (mut app, dir) = two_docked_terminals("dual-hide-both");
+    app.toggle_dual_terminal(true);
+    app.toggle_dual_terminal(false);
+    paint(&mut app);
+    assert!(!app.terminal.open);
+    assert_eq!(app.layout.terminal.h, 0.0);
+    assert_eq!(app.layout.terminal_secondary.w, 0.0);
+    let right = app
+        .hits
+        .status
+        .iter()
+        .find(|(_, item)| *item == StatusItem::TerminalRight)
+        .unwrap()
+        .0;
+    click(&mut app, (right.x + right.w / 2.0, right.y + right.h / 2.0));
+    paint(&mut app);
+    assert!(app.terminal.open && app.terminal.dual_right_open && !app.terminal.dual_bottom_open);
+    assert_eq!(app.terminal.tab().map(|tab| tab.id), Some(2));
+    assert_eq!(app.layout.terminal.h, 0.0);
+    let bottom = app
+        .hits
+        .status
+        .iter()
+        .find(|(_, item)| *item == StatusItem::Terminal)
+        .unwrap()
+        .0;
+    click(
+        &mut app,
+        (bottom.x + bottom.w / 2.0, bottom.y + bottom.h / 2.0),
+    );
+    paint(&mut app);
+    assert!(app.terminal.dual_bottom_open && app.terminal.dual_right_open);
+    assert_eq!(app.terminal.group_tabs(0)[0].id, 1);
+    assert_eq!(app.terminal.group_tabs(1)[0].id, 2);
+    assert!(app.terminal.want.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn right_only_session_restores_on_the_right_and_bottom_can_be_reopened() {
+    let (mut app, dir) = two_docked_terminals("dual-restore-right-only");
+    app.focus_terminal_group(0);
+    app.confirmed_terminal_close(1, true);
+    paint(&mut app);
+    let saved = app.terminal_session_with_tabs(&[]).unwrap();
+    assert!(
+        saved.dual && saved.dual_first_right && saved.dual_right_open && !saved.dual_bottom_open
+    );
+    let mut state = winc_config::State::default();
+    state.set_session(winc_config::Session {
+        folder: dir.clone(),
+        terminal: Some(saved),
+        ..Default::default()
+    });
+    let json = state.to_json();
+    let parsed = winc_config::State::parse(&json);
+    let saved = parsed.session_for(&dir).unwrap().terminal.as_ref().unwrap();
+    let mut restored = app_with(&dir.join("short.rs"), false);
+    restored.config.terminal_enabled = Some(true);
+    restored.restore_terminal(saved);
+    paint(&mut restored);
+    assert!(restored.terminal.dual_first_right && restored.terminal.dual_right_open);
+    assert!(!restored.terminal.dual_bottom_open);
+    assert!(restored.layout.terminal_secondary.w > 0.0);
+    assert_eq!(restored.layout.terminal.h, 0.0);
+    restored.toggle_dual_terminal(false);
+    paint(&mut restored);
+    assert!(restored.terminal.dual_bottom_open && restored.terminal.dual_right_open);
+    assert!(!restored.terminal.dual_first_right);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn enabling_dual_from_a_right_panel_keeps_existing_shell_on_the_right() {
+    let (mut app, dir, _) = terminal_app("dual-from-right");
+    app.config.terminal_right = Some(true);
+    app.relayout();
+    app.set_terminal_dual();
+    paint(&mut app);
+    assert!(app.terminal.dual_bottom_open && app.terminal.dual_right_open);
+    assert_eq!(app.terminal.group_tabs(1)[0].id, 1);
+    assert!(app.terminal.group_tabs(0).is_empty());
+    assert_eq!(app.terminal.want.len(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn moving_the_last_right_tab_to_bottom_hides_right_and_allows_reopening() {
+    use crate::app::terminal::groups::GroupDrop;
+    let (mut app, dir) = two_docked_terminals("dual-move-last-right");
+    app.move_terminal_tab(2, GroupDrop::Into { group: 0, at: None });
+    paint(&mut app);
+    assert!(!app.terminal.dual_right_open && app.terminal.dual_bottom_open);
+    assert_eq!(app.layout.terminal_secondary.w, 0.0);
+    assert_eq!(
+        app.terminal
+            .group_tabs(0)
+            .iter()
+            .map(|tab| tab.id)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    app.toggle_dual_terminal(true);
+    paint(&mut app);
+    assert!(app.terminal.dual_right_open && app.layout.terminal_secondary.w > 0.0);
+    assert_eq!(app.terminal.want.len(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn moving_the_last_bottom_tab_to_right_hides_bottom_and_keeps_right() {
+    use crate::app::terminal::groups::GroupDrop;
+    let (mut app, dir) = two_docked_terminals("dual-move-last-bottom");
+    app.move_terminal_tab(1, GroupDrop::Into { group: 1, at: None });
+    paint(&mut app);
+    assert!(!app.terminal.dual_bottom_open && app.terminal.dual_right_open);
+    assert!(app.terminal.dual_first_right);
+    assert_eq!(app.layout.terminal.h, 0.0);
+    assert_eq!(
+        app.terminal
+            .group_tabs(0)
+            .iter()
+            .map(|tab| tab.id)
+            .collect::<Vec<_>>(),
+        [2, 1]
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn old_dual_session_with_only_one_panel_does_not_restore_an_empty_right_side() {
+    let (mut app, dir, _) = terminal_app("dual-legacy-empty-side");
+    app.terminal = Default::default();
+    let saved = winc_config::TerminalSession {
+        tabs: vec![dir.clone()],
+        open: true,
+        dual: true,
+        dual_bottom_open: true,
+        dual_right_open: true,
+        ..Default::default()
+    };
+    app.restore_terminal(&saved);
+    paint(&mut app);
+    assert!(app.terminal.dual_bottom_open && !app.terminal.dual_right_open);
+    assert_eq!(app.layout.terminal_secondary.w, 0.0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn moving_right_terminal_to_editor_closes_right_without_closing_bottom() {
+    let (mut app, dir) = two_docked_terminals("dual-right-to-editor");
+    app.focus_terminal_group(1);
+    app.move_terminal_to_editor();
+    paint(&mut app);
+    assert!(!app.terminal.dual_right_open && app.terminal.dual_bottom_open);
+    assert_eq!(app.layout.terminal_secondary.w, 0.0);
+    assert!(
+        app.editor
+            .active()
+            .is_some_and(|document| document.terminal)
+    );
+    assert!(app.terminal.all_tabs().any(|tab| tab.id == 1));
+    assert!(app.terminal.all_tabs().any(|tab| tab.id == 2));
+    app.toggle_dual_terminal(true);
+    paint(&mut app);
+    assert!(app.terminal.dual_right_open && app.layout.terminal_secondary.w > 0.0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn after_closing_both_last_tabs_either_side_can_start_alone() {
+    let (mut app, dir) = two_docked_terminals("dual-close-both");
+    app.confirmed_terminal_close(2, true);
+    app.confirmed_terminal_close(1, true);
+    paint(&mut app);
+    assert!(!app.terminal.open && !app.terminal.dual_bottom_open && !app.terminal.dual_right_open);
+    let right = app
+        .hits
+        .status
+        .iter()
+        .find(|(_, item)| *item == StatusItem::TerminalRight)
+        .unwrap()
+        .0;
+    click(&mut app, (right.x + right.w / 2.0, right.y + right.h / 2.0));
+    paint(&mut app);
+    assert!(app.terminal.open && app.terminal.dual_right_open && !app.terminal.dual_bottom_open);
+    assert!(app.terminal.dual_first_right);
+    assert!(app.layout.terminal_secondary.w > 0.0);
+    assert_eq!(app.layout.terminal.h, 0.0);
+    assert_eq!(app.terminal.want.len(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn dual_terminal_panels_remain_visible_in_a_narrow_window() {
+    let (mut app, dir) = two_docked_terminals("dual-narrow-window");
+    for (width, height) in [(640.0, 480.0), (480.0, 320.0)] {
+        app.frame.renderer = Some(
+            Renderer::offscreen(width, height, SCALE, app.palette.frame_bg, None, None).unwrap(),
+        );
+        paint(&mut app);
+        let bottom = app.layout.terminal;
+        let right = app.layout.terminal_secondary;
+        assert!(
+            bottom.w > 0.0 && bottom.h > 0.0,
+            "{width}x{height}: {bottom:?}"
+        );
+        assert!(
+            right.w > 0.0 && right.h > 0.0,
+            "{width}x{height}: {right:?}"
+        );
+        assert!(
+            bottom.right() <= right.x,
+            "{width}x{height}: {bottom:?} {right:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn terminal_shortcut_and_status_switches_reopen_after_both_panels_are_hidden() {
+    let (mut app, dir) = two_docked_terminals("dual-shortcut-switches");
+    app.focus_terminal_group(1);
+    app.toggle_terminal();
+    assert!(!app.terminal.dual_right_open && app.terminal.dual_bottom_open);
+    app.toggle_terminal();
+    assert!(!app.terminal.open && !app.terminal.dual_bottom_open && !app.terminal.dual_right_open);
+    app.toggle_terminal();
+    assert!(app.terminal.open && app.terminal.dual_bottom_open && !app.terminal.dual_right_open);
+    assert_eq!(app.terminal.tab().map(|tab| tab.id), Some(1));
+    app.toggle_dual_terminal(true);
+    assert!(app.terminal.dual_right_open);
+    assert_eq!(app.terminal.tab().map(|tab| tab.id), Some(2));
+    app.set_terminal_open(false);
+    app.toggle_dual_terminal(true);
+    assert!(app.terminal.open && app.terminal.dual_right_open);
+    assert_eq!(app.terminal.tab().map(|tab| tab.id), Some(2));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn right_area_closes_only_after_its_last_tab_is_closed() {
+    let (mut app, dir) = two_docked_terminals("dual-right-multiple-tabs");
+    app.focus_terminal_group(1);
+    let size = app.terminal_size();
+    app.terminal.tabs.push(TermTab::new(3, size));
+    app.terminal.active = 1;
+    app.confirmed_terminal_close(2, true);
+    paint(&mut app);
+    assert!(app.terminal.dual_right_open && app.layout.terminal_secondary.w > 0.0);
+    assert_eq!(app.terminal.group_tabs(1)[0].id, 3);
+    app.confirmed_terminal_close(3, true);
+    paint(&mut app);
+    assert!(!app.terminal.dual_right_open);
+    assert_eq!(app.layout.terminal_secondary.w, 0.0);
+    assert_eq!(app.terminal.group_tabs(0)[0].id, 1);
+    let _ = std::fs::remove_dir_all(dir);
+}

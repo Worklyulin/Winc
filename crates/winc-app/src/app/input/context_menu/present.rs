@@ -415,7 +415,23 @@ impl App {
                     (self.remote_enabled()).then(crate::app::remote::refresh_hosts),
                     root.is_some_and(winc_backend::is_remote),
                 ));
+                let opened = root.is_some();
                 self.add_folder_entries(&mut menu);
+                if opened {
+                    let mut colors = vec![
+                        MenuEntry::Item(MenuCommand::WorkspaceColor(None), true),
+                        MenuEntry::Separator,
+                    ];
+                    colors.extend(
+                        (0..winc_config::BADGE_COLORS)
+                            .map(|i| MenuEntry::Item(MenuCommand::WorkspaceColor(Some(i)), true)),
+                    );
+                    menu.push(MenuEntry::Separator);
+                    menu.push(MenuEntry::Submenu(
+                        t!("workspace-color-menu").to_owned(),
+                        colors,
+                    ));
+                }
                 menu
             }
             MenuTarget::Tree(Some(_))
@@ -620,7 +636,9 @@ impl App {
                         !matches!(
                             entry,
                             MenuEntry::Item(
-                                MenuCommand::TerminalMaximize | MenuCommand::TerminalDock,
+                                MenuCommand::TerminalMaximize
+                                    | MenuCommand::TerminalDock
+                                    | MenuCommand::TerminalPositionBoth,
                                 _
                             )
                         )
@@ -1303,7 +1321,14 @@ impl App {
             MenuCommand::DefaultShellCustom => self.configured_shell().is_some_and(|configured| {
                 (self.terminal.shells.iter()).all(|shell| shell.command != configured.command)
             }),
-            MenuCommand::TerminalPosition(right) => self.terminal_right() == right,
+            MenuCommand::WorkspaceColor(color) => self
+                .editor
+                .root()
+                .is_some_and(|root| self.state.workspace_color(root) == color),
+            MenuCommand::TerminalPositionBoth => self.terminal.dual,
+            MenuCommand::TerminalPosition(right) => {
+                !self.terminal.dual && self.terminal_right() == right
+            }
             MenuCommand::TerminalTabPosition(right) => {
                 (self.config.terminal_vertical_tabs == Some(true)) == right
             }

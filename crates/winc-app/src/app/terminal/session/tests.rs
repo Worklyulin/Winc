@@ -65,3 +65,26 @@ fn mixed_positions_skip_ephemeral_tabs_and_shell_entries_stay_grouped() {
     );
     assert!(!saved.open);
 }
+
+#[test]
+fn dual_remote_terminal_directories_keep_the_ssh_target() {
+    let target = winc_backend::Target::new("dev@example-host:2222").unwrap();
+    for directory in [b"/srv/app".as_slice(), b"/srv/app/tools".as_slice()] {
+        let path = winc_backend::virtual_path(&target, directory);
+        let bytes = os_bytes(path.as_os_str());
+        let started = helper::launch(None, bytes, cfg!(windows), helper::Integration::Off);
+        assert_eq!(started.program.as_deref(), Some(b"ssh".as_slice()));
+        let args: Vec<_> = started
+            .args
+            .iter()
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .collect();
+        assert!(args.iter().any(|arg| arg == "dev@example-host"), "{args:?}");
+        assert!(args.iter().any(|arg| arg == "2222"), "{args:?}");
+        let command = args.last().unwrap();
+        assert!(
+            command.contains(&format!("cd '{}'", String::from_utf8_lossy(directory))),
+            "{args:?}"
+        );
+    }
+}

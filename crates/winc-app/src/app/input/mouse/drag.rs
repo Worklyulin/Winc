@@ -160,11 +160,10 @@ impl App {
             }
             Drag::OutlineDivider { start, size } => self.drag_outline_divider(start, size, y),
             Drag::GitPanelDivider { start, size } => self.drag_git_panel(size - (y - start)),
-            Drag::TerminalDivider { start, size } => {
+            Drag::TerminalDivider { start, size, right } => {
                 // 向上（面板在右侧时向左）拖动使面板变大；按排版允许的范围限制后再记录，
                 // 使记录的尺寸等于绘制的尺寸。拖过编辑区最小尺寸的一半时吸附为最大化，往回拖
                 // 又松开吸附，从最大的平常尺寸继续拖。
-                let right = self.terminal_right();
                 let wanted = if right {
                     size - (x - start)
                 } else {
@@ -185,7 +184,9 @@ impl App {
                     self.terminal.height = wanted;
                 }
                 self.relayout();
-                let drawn = if right {
+                let drawn = if right && self.terminal.dual {
+                    self.layout.terminal_secondary.w
+                } else if right {
                     self.layout.terminal.w
                 } else {
                     self.layout.terminal.h
@@ -196,7 +197,7 @@ impl App {
                     self.terminal.height = drawn;
                 }
                 // 吸附、松开吸附时和 ⌘⇧↩ 一样过渡；状态不变时继续原来的过渡。
-                let snap = drawn > 0.0 && wanted - drawn > keep / 2.0;
+                let snap = !self.terminal.dual && drawn > 0.0 && wanted - drawn > keep / 2.0;
                 self.terminal.maximized = snap;
                 self.terminal.grow = grow;
                 if snap != was {

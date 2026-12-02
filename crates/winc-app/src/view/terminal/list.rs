@@ -11,7 +11,7 @@ pub(super) fn draw_list(app: &mut App, frame: &mut Frame<'_>) {
         return;
     };
     let p = app.palette;
-    let clip = list.intersect(app.layout.terminal);
+    let clip = list.intersect(app.terminal_group_card_in(app.layout.terminal));
     frame.rect_clipped(
         Rect::new(list.x, list.y, 1.0, list.h),
         p.separator,

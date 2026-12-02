@@ -248,3 +248,16 @@ menu-shortcut-reset = Reset to Default
 
 menu-hex-copy-text = Copy as Text
 menu-hex-go-to = Go to Offset…
+
+workspace-color-menu = Workspace Color
+workspace-color-none = Use Theme Color
+workspace-color-red = Red
+workspace-color-orange = Orange
+workspace-color-yellow = Yellow
+workspace-color-green = Green
+workspace-color-teal = Teal
+workspace-color-blue = Blue
+workspace-color-indigo = Indigo
+workspace-color-purple = Purple
+workspace-color-pink = Pink
+workspace-color-gray = Gray

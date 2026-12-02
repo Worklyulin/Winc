@@ -159,7 +159,7 @@ impl App {
         } else if self
             .terminal_tab_list()
             .is_some_and(|list| list.contains(x, y))
-            || (l.terminal.contains(x, y) && y < terminal_header)
+            || (group.contains(x, y) && y < terminal_header)
         {
             ScrollTarget::TerminalStrip
         } else if self.terminal_contains(x, y) {
